@@ -83,3 +83,6 @@ COMPETITOR_REPOS/
 CHAT_HISTORY_SUMMARY.txt
 *.chat_summary.txt
 
+# Node dependencies
+node_modules/
+
