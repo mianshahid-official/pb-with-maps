@@ -226,7 +226,7 @@ Return ONLY valid JSON.
             prompt=user_prompt,
             system_prompt=system_prompt,
             temperature=0.2,
-            max_tokens=3500
+            max_tokens=8192
         )
 
         clean_json = raw_response.strip()

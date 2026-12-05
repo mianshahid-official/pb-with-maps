@@ -349,7 +349,7 @@ RULES:
 6. Keep visual_description to 2-3 vivid present-tense sentences (35-65 words).
 7. Map Modality ("tactical_map"): Set "visual_modality": "tactical_map" ONLY when the line genuinely depicts macro geography, borders, countries, seas, offshore oil/gas fields, pipelines/railways/routes, naval voyages, battlefronts, or macro resource/economic comparisons (NEVER for indoor rooms, portraits, or dialogue; avoid >2 consecutive map scenes). When "tactical_map", also include "map_spec":
    - Use "engine": "mapcast" (basemap "paper") for country highlights, split borders, globe dives, flights, or data choropleths. Never label all of Russia as "SIBERIA"; use "RUSSIA\\n(Siberia)" or highlight regional oblasts.
-   - Use "engine": "geomap" (theme "oldatlas") for animated pipelines/routes ("line"), 3D vehicles ("model3d"), blasts ("strike"), advancing fronts ("capture"), or bar/counter charts ("chart") with a "banner": {"tab": "YEAR", "title": "...", "sub": "..."}. For open-sea/offshore points, set camera.offshore=true, zoomA/zoomB in 5.5-6.0 so neighboring coastlines remain visible, and add a dashed distance line.
+   - Use "engine": "geomap" (theme "oldatlas") for animated pipelines/routes ("line"), 3D vehicles ("model3d"), blasts ("strike"), advancing fronts ("capture"), or bar/counter charts ("chart") with a "banner": {{"tab": "YEAR", "title": "...", "sub": "..."}}. For open-sea/offshore points, set camera.offshore=true, zoomA/zoomB in 5.5-6.0 so neighboring coastlines remain visible, and add a dashed distance line.
 
 CONTEXT BEFORE (read-only, do not output):
 {ctx_before}

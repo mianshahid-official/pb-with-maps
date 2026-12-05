@@ -3403,10 +3403,19 @@ class MainWindow(QMainWindow):
                         proj = ProjectManager.load_project(proj_dir)
                         self._apply_project_to_ui(proj, auto_switch_tab=True)
                         if dlg.action == "resume":
-                            if proj.state.story_raw_text:
+                            if proj.state.scenes:
+                                if hasattr(self, "sidebar"):
+                                    self.sidebar.set_current_page("studio")
+                                self._on_retry_failed_prompts()
+                            elif proj.state.story_raw_text:
                                 self._on_start_generation()
                             else:
-                                QMessageBox.information(self, "Story Required", "Please enter or check the story script in Tab 1, then click Generate Storyboard.")
+                                ProjectManager.clear_job_in_progress(proj_dir)
+                                QMessageBox.information(
+                                    self,
+                                    "Incomplete Recovery Data",
+                                    "This interrupted session crashed before saving the script or storyboard scenes, so it has been cleared. Please load your project folder in Step 1 to start fresh.",
+                                )
                     except Exception as e:
                         QMessageBox.warning(self, "Recovery Notice", f"Could not load project: {str(e)}")
                 elif dlg.action == "discard":

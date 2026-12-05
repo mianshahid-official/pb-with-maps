@@ -248,3 +248,127 @@ def test_regenerate_single_scene_raises_instead_of_1line_stub():
     with pytest.raises(RuntimeError):
         Stage3PromptGenerator.regenerate_single_scene(scene=sc, engine=_FailingEngine())
     assert sc.generation_status == "error"
+
+
+def test_stage2_describe_scene_batch_formats_prompt_and_parses_map_spec():
+    import json
+    from backend.pipeline.stage2_visual_storyboard import Stage2VisualStoryboard
+
+    class _MockStage2Engine:
+        def generate_text(self, prompt: str, **kwargs) -> str:
+            assert "tactical_map" in prompt
+            return json.dumps([
+                {
+                    "scene_id": "001",
+                    "environment": "Botswana border",
+                    "characters": [],
+                    "visual_subject": "Botswana and Zimbabwe border map",
+                    "visual_idea": "Highlight Botswana and Zimbabwe",
+                    "visual_description": "Archival parchment map highlighting Botswana and Zimbabwe side by side.",
+                    "camera_framing": "Top-down map",
+                    "visual_modality": "tactical_map",
+                    "map_spec": {
+                        "engine": "mapcast",
+                        "basemap": "paper",
+                        "highlights": [{"country": "Botswana"}, {"country": "Zimbabwe"}],
+                    },
+                }
+            ])
+
+    sc1 = _make_scene(1, 0.0, 4.0, subject="Botswana vs Zimbabwe")
+    res = Stage2VisualStoryboard._describe_scene_batch(
+        [sc1], [sc1], {"001": 0}, "Summary: Botswana vs Zimbabwe", _MockStage2Engine()
+    )
+    assert "001" in res
+    assert res["001"]["visual_modality"] == "tactical_map"
+    assert res["001"]["map_spec"]["engine"] == "mapcast"
+
+
+def test_repair_and_parse_json_recovers_truncated_stage1_bible():
+    from backend.inference.engine import BaseInferenceEngine
+
+    truncated = (
+        '{\n'
+        '  "story_bible": {\n'
+        '    "logline": "Botswana vs Zimbabwe economic history",\n'
+        '    "genre_and_tone": "Historical Documentary"\n'
+        '  },\n'
+        '  "characters": [\n'
+        '    {"name": "Seretse Khama", "physical_description": "Dignified statesman"},\n'
+        '    {"name": "Robert Mugabe", "physical_description": "Tailored suit'
+    )
+    parsed = BaseInferenceEngine.repair_and_parse_json(truncated)
+    assert parsed["story_bible"]["logline"] == "Botswana vs Zimbabwe economic history"
+    assert len(parsed["characters"]) >= 1
+    assert parsed["characters"][0]["name"] == "Seretse Khama"
+
+
+def test_job_create_request_has_aspect_ratio_default():
+    from app.ai.schemas import JobCreateRequest
+
+    req = JobCreateRequest(project_name="Demo", story_text="Once upon a time")
+    assert req.aspect_ratio == "16:9"
+
+
+def test_prompt_grid_renders_cards_and_toggles_modality():
+    from PySide6.QtWidgets import QApplication
+    from app.ui.widgets.prompt_grid import PromptGridWidget
+
+    app = QApplication.instance() or QApplication([])
+    grid = PromptGridWidget()
+    sc1 = _make_scene(1, 0.0, 4.0, subject="Botswana border map", modality="tactical_map")
+    sc2 = _make_scene(2, 4.0, 8.0, subject="Kalahari desert", modality="cinematic_scene")
+    grid.load_scenes([sc1, sc2], force=True)
+    app.processEvents()
+
+    assert len(grid._card_widgets) == 2
+    card0 = grid._card_widgets[0]
+    assert card0.scene.is_map_scene
+    card0._on_toggle_modality()
+    assert not card0.scene.is_map_scene
+    card0._on_toggle_modality()
+    assert card0.scene.is_map_scene
+
+
+def test_normalize_map_spec_handles_string_highlights_and_camera():
+    from app.core.map_engine import MapEngine
+
+    sc = _make_scene(53, 0.0, 2.94, subject="Luzon Strait", modality="tactical_map")
+    spec = MapEngine.normalize_map_spec(
+        {"engine": "mapcast", "highlights": ["Taiwan", "Philippines"]},
+        sc,
+    )
+    assert spec["highlights"][0]["country"] == "Taiwan"
+    assert spec["highlights"][1]["country"] == "Philippines"
+
+    geomap_spec = MapEngine.normalize_map_spec(
+        {"engine": "geomap", "camera": "push-in"},
+        sc,
+    )
+    assert geomap_spec["camera"] == {}
+
+
+def test_direct_map_spec_with_llm_builds_geomap_arrows():
+    import json
+    from app.core.map_engine import MapEngine
+
+    class _MockDirectorEngine:
+        def generate_text(self, prompt: str, system_prompt=None, temperature=None, max_tokens=None) -> str:
+            assert "Zululand" in prompt
+            return json.dumps({
+                "engine": "geomap",
+                "theme": "oldatlas",
+                "camera": {"centerA": [31.0, -28.5], "centerB": [26.0, -24.0], "zoomA": 4.4, "zoomB": 5.5, "pitch": 32, "bearing": 0},
+                "banner": {"tab": "1820s", "title": "MFECANE EXPANSION", "sub": "Southern African High Plateau"},
+                "layers": [
+                    {"kind": "line", "anim": "draw", "start": 0.3, "duration": 2.2, "geom": {"type": "LineString", "coordinates": [[31.4, -28.3], [25.9, -24.6]]}, "style": {"color": "#b91c1c", "width": 5, "arrow": True}}
+                ],
+            })
+        def repair_and_parse_json(self, raw: str):
+            return json.loads(raw)
+
+    sc = _make_scene(45, 0.0, 4.46, subject="Crimson arrows expanding outward from Zululand", modality="tactical_map")
+    spec = MapEngine.direct_map_spec_with_llm(sc, story_context="Botswana vs Zimbabwe", style_name="Century-Old Photograph", engine=_MockDirectorEngine())
+    assert spec["engine"] == "geomap"
+    assert spec["layers"][0]["anim"] == "draw"
+    assert spec["banner"]["title"] == "MFECANE EXPANSION"

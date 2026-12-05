@@ -550,6 +550,25 @@ class PromptCardWidget(QFrame):
             self.card_approve_btn.setStyleSheet(f"background-color: {COLOR_GLASS_SURFACE_2}; color: {COLOR_TEXT_SECONDARY}; border: 1px solid {COLOR_BORDER_SUBTLE}; border-radius: 4px; padding: 0 8px; font-size: 11px; font-weight: 600;")
         self.edit_requested.emit(self.scene)
 
+    def _on_toggle_modality(self):
+        """Switches this scene between Still Image (cinematic_scene) and Map Animation (tactical_map)."""
+        if self.scene.is_map_scene:
+            self.scene.visual_modality = "cinematic_scene"
+            if not (self.scene.prompt and self.scene.prompt.strip()) or self.scene.prompt.strip().startswith(("[Map", "[Planned Visual")):
+                self.scene.generation_status = "pending"
+        else:
+            self.scene.visual_modality = "tactical_map"
+        self.update_scene(self.scene)
+        self.edit_requested.emit(self.scene)
+
+    def _on_preview_map(self):
+        """Opens the rendered MP4 map animation in the OS default media player."""
+        map_path = getattr(self.scene, "map_video_path", None)
+        if map_path and Path(map_path).exists():
+            from PySide6.QtGui import QDesktopServices
+            from PySide6.QtCore import QUrl
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(map_path).resolve())))
+
 
 class PromptGridWidget(QWidget):
     """The complete responsive Grid Matrix of generated visual scene prompt cards."""

@@ -88,15 +88,34 @@ class BaseInferenceEngine(ABC):
                         pass
 
         if first_brace != -1:
-            matches = list(re.finditer(r"\}\s*,?", cleaned))
-            if matches:
-                for m in reversed(matches[-10:]):
-                    candidate = cleaned[first_brace:m.end()].rstrip(", \t\r\n")
-                    for closing in ["]}", "}", "]}}", "}\n}"]:
-                        try:
-                            return json.loads(candidate + closing)
-                        except json.JSONDecodeError:
-                            pass
+            # General stack-based truncation recovery for nested Stage 1/2/3 JSON
+            sub_trunc = cleaned[first_brace:]
+            # Trim back to last complete '}' or ']' or '"' before trying stack closure
+            for cut_m in reversed(list(re.finditer(r"[\}\]\"]", sub_trunc))[-12:]):
+                cand = re.sub(r",\s*$", "", sub_trunc[:cut_m.end()].rstrip())
+                cand = re.sub(r",\s*([}\]])", r"\1", cand)
+                stack = []
+                in_str = False
+                esc = False
+                for ch in cand:
+                    if esc:
+                        esc = False
+                        continue
+                    if ch == "\\" and in_str:
+                        esc = True
+                        continue
+                    if ch == '"':
+                        in_str = not in_str
+                    elif not in_str:
+                        if ch in "{[":
+                            stack.append("}" if ch == "{" else "]")
+                        elif ch in "}]" and stack:
+                            stack.pop()
+                if not in_str and stack:
+                    try:
+                        return json.loads(cand + "".join(reversed(stack)))
+                    except json.JSONDecodeError:
+                        pass
 
         raise JSONParseError(f"Failed to parse structured JSON from model response: {raw_text[:300]}...")
 

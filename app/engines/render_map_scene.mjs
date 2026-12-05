@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { chromium } from './mapcast/node_modules/playwright/index.mjs';
 import { render as renderMapcast } from './mapcast/src/render.js';
+import { loadCountries, findCountry } from './mapcast/src/geo.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GEOMAP_ROOT = join(__dirname, 'geomap');
@@ -67,17 +68,48 @@ function runFFmpeg(args) {
 async function renderWithMapcast(spec, rawOut) {
   const w = spec.width || 1280;
   const h = spec.height || 720;
+  const validMoves = new Set(['push-in', 'zoom-in', 'fly', 'globe', 'orbit', 'static']);
+  let cam = spec.camera || 'push-in';
+  if (typeof cam === 'string' && !validMoves.has(cam)) cam = 'push-in';
+  if (cam && typeof cam === 'object' && cam.move && !validMoves.has(cam.move)) cam = { ...cam, move: 'push-in' };
+
   const scene = {
     width: w,
     height: h,
     fps: spec.fps || 24,
-    duration: Math.max(1.5, Number(spec.duration) || 5.0),
+    duration: Math.min(120, Math.max(1.5, Number(spec.duration) || 5.0)),
     basemap: spec.basemap || 'paper',
-    camera: spec.camera || 'push-in',
+    camera: cam,
     effects: spec.effects || { grade: 'muted', vignette: 0.45, borders: true },
     ...(spec.highlights ? { highlights: spec.highlights } : {}),
     ...(spec.data ? { data: spec.data } : {}),
   };
+  if (Array.isArray(scene.highlights) && scene.highlights.length > 0) {
+    const countries = await loadCountries();
+    const valid = [];
+    for (const hl of scene.highlights) {
+      if (!hl || (!hl.country && !hl.region)) continue;
+      if (hl.region && !hl.country) {
+        valid.push(hl);
+        continue;
+      }
+      try {
+        findCountry(countries, hl.country);
+        valid.push(hl);
+      } catch {
+        console.warn(`[render_map_scene] Skipping unknown mapcast country: "${hl.country}"`);
+      }
+    }
+    if (valid.length > 0) {
+      scene.highlights = valid;
+    } else if (!scene.data) {
+      scene.highlights = [{ country: 'United Kingdom', style: 'outline', opacity: 0.0, border: false, label: false }];
+    } else {
+      delete scene.highlights;
+    }
+  } else if (!scene.data && (!Array.isArray(scene.highlights) || scene.highlights.length === 0)) {
+    scene.highlights = [{ country: 'United Kingdom', style: 'outline', opacity: 0.0, border: false, label: false }];
+  }
   await renderMapcast(scene, rawOut);
 }
 
@@ -131,6 +163,7 @@ async function renderWithGeomap(spec, rawOut, sharedBrowser, sharedPort) {
 
       for (const lSpec of scSpec.layers || []) {
         const ly = newLayer(lSpec.kind, lSpec.geom || null, { start: lSpec.start ?? 0.3, name: lSpec.name || lSpec.kind });
+        if (lSpec.anim) ly.anim = lSpec.anim;
         ly.duration = lSpec.duration ?? Math.max(1.0, dur * 0.7);
         if (lSpec.hold !== undefined) ly.hold = lSpec.hold;
         if (lSpec.style) ly.style = { ...ly.style, ...lSpec.style };

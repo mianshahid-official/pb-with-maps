@@ -64,6 +64,29 @@ KNOWN_PLACES: Dict[str, Tuple[str, Tuple[float, float]]] = {
     "spain": ("Spain", (-3.70, 40.42)),
     "japan": ("Japan", (139.69, 35.69)),
     "brazil": ("Brazil", (-47.88, -15.79)),
+    "botswana": ("Botswana", (24.68, -22.33)),
+    "gaborone": ("Botswana", (25.91, -24.65)),
+    "kalahari": ("Botswana", (22.0, -23.5)),
+    "bechuanaland": ("Botswana", (24.68, -22.33)),
+    "zimbabwe": ("Zimbabwe", (29.15, -19.02)),
+    "rhodesia": ("Zimbabwe", (31.05, -17.83)),
+    "harare": ("Zimbabwe", (31.05, -17.83)),
+    "south africa": ("South Africa", (25.0, -29.0)),
+    "zululand": ("South Africa", (31.4, -28.3)),
+    "limpopo": ("South Africa", (29.4, -22.5)),
+    "mafeking": ("South Africa", (25.64, -25.86)),
+    "taiwan": ("Taiwan", (120.96, 23.70)),
+    "taipei": ("Taiwan", (121.56, 25.03)),
+    "hsinchu": ("Taiwan", (120.97, 24.81)),
+    "kaohsiung": ("Taiwan", (120.30, 22.63)),
+    "formosa": ("Taiwan", (120.96, 23.70)),
+    "philippines": ("Philippines", (121.77, 12.88)),
+    "manila": ("Philippines", (120.98, 14.60)),
+    "luzon": ("Philippines", (121.0, 16.0)),
+    "estonia": ("Estonia", (25.01, 58.60)),
+    "moldova": ("Moldova", (28.37, 47.41)),
+    "vietnam": ("Vietnam", (108.28, 14.06)),
+    "malaysia": ("Malaysia", (101.98, 4.21)),
 }
 
 
@@ -121,7 +144,8 @@ class MapEngine:
 
         if out.get("engine") == "geomap":
             out.setdefault("theme", "oldatlas")
-            cam = dict(out.get("camera") or {})
+            raw_cam = out.get("camera")
+            cam = dict(raw_cam) if isinstance(raw_cam, dict) else {}
             if cam.get("offshore") and float(cam.get("zoomA", 6.0)) > 6.2:
                 cam["zoomA"] = 5.6
                 cam["zoomB"] = min(float(cam.get("zoomB", 6.0)), 6.0)
@@ -129,12 +153,58 @@ class MapEngine:
         else:
             out["engine"] = "mapcast"
             out.setdefault("basemap", "paper")
-            out.setdefault("camera", "push-in")
-            out.setdefault("effects", {"grade": "muted", "vignette": 0.45, "borders": True})
+            cam_val = out.get("camera")
+            if not cam_val or cam_val in ("push-in", "static"):
+                hl_cnt = len(out.get("highlights") or []) if isinstance(out.get("highlights"), list) else 1
+                out["camera"] = "fly" if hl_cnt >= 2 else "zoom-in"
+            if not isinstance(out.get("effects"), dict):
+                out["effects"] = {"grade": "muted", "vignette": 0.45, "borders": True}
+            raw_hl = out.get("highlights")
+            if isinstance(raw_hl, (str, dict)):
+                raw_hl = [raw_hl]
+            hist_aliases = {
+                "rhodesia": "Zimbabwe",
+                "southern rhodesia": "Zimbabwe",
+                "bechuanaland": "Botswana",
+                "zululand": "South Africa",
+                "natal": "South Africa",
+                "cape colony": "South Africa",
+                "transvaal": "South Africa",
+                "soviet union": "Russia",
+                "ussr": "Russia",
+                "formosa": "Taiwan",
+                "ceylon": "Sri Lanka",
+                "siam": "Thailand",
+                "persia": "Iran",
+                "tanganyika": "Tanzania",
+                "zaire": "Democratic Republic of the Congo",
+                "east germany": "Germany",
+                "west germany": "Germany",
+                "ottoman empire": "Turkey",
+                "british empire": "United Kingdom",
+                "luzon strait": "Philippines",
+                "taiwan strait": "Taiwan",
+                "south china sea": "Philippines",
+                "southern africa": "South Africa",
+                "east asia": "Taiwan",
+                "southeast asia": "Philippines",
+                "eastern europe": "Poland",
+            }
             highlights = []
-            for h in out.get("highlights") or []:
-                hc = dict(h)
+            for h in raw_hl or []:
+                if isinstance(h, dict):
+                    hc = dict(h)
+                elif isinstance(h, str) and h.strip():
+                    name = h.strip()
+                    hc = {"country": name, "label": name.upper(), "color": "#B91C1C"}
+                else:
+                    continue
                 c_name = str(hc.get("country", "")).strip()
+                mapped = hist_aliases.get(c_name.lower())
+                if mapped:
+                    hc.setdefault("label", c_name.upper())
+                    hc["country"] = mapped
+                    c_name = mapped
                 lbl = str(hc.get("label", "") or "")
                 if c_name.lower() == "russia" and "siberia" in lbl.lower() and "russia" not in lbl.lower():
                     hc["label"] = "RUSSIA\n(Siberia)"
@@ -225,7 +295,7 @@ class MapEngine:
             lbl = "RUSSIA\n(Siberia)" if cname == "Russia" and "siberia" in text else cname.upper()
             highlights.append({"country": cname, "style": "highlight" if len(matched_countries) <= 2 else "solid", "color": palette[idx % len(palette)], "label": lbl})
 
-        camera = "globe" if re.search(r"\b(global|world)\b", text) else ("fly" if len(highlights) >= 3 else "push-in")
+        camera = "globe" if re.search(r"\b(global|world)\b", text) else ("fly" if len(highlights) >= 2 else "zoom-in")
         return cls.normalize_map_spec(
             {
                 "engine": "mapcast",
@@ -236,6 +306,75 @@ class MapEngine:
             },
             scene,
         )
+
+    @classmethod
+    def direct_map_spec_with_llm(
+        cls,
+        scene: VisualScene,
+        story_context: str = "",
+        style_name: str = "Century-Old Photograph",
+        engine=None,
+    ) -> Dict[str, Any]:
+        """
+        Uses Groq (via `engine`) with a dedicated Map Director prompt tailored to
+        `mapcast` and `geomap` so every tactical_map scene has dynamic camera motion,
+        clear country/region labels, and animated arrows/pins/highlights.
+        Falls back to `infer_map_spec` if `engine` is unavailable or fails.
+        """
+        if engine is None:
+            return cls.infer_map_spec(scene)
+
+        dur = max(1.5, float(scene.duration or 5.0))
+        system_prompt = (
+            "You are a Master Historical & Documentary Map Animation Director.\n"
+            "You direct two map rendering engines: `mapcast` and `geomap`. Output ONLY valid JSON.\n\n"
+            "STRICT QUALITY RULES:\n"
+            "1. NEVER produce a static or unlabeled map. Every scene MUST have active camera motion AND clear visible highlights, arrows, pins, or labels.\n"
+            "2. Choose `geomap` whenever the visual describes: arrows/invasions/migrations, rivers/straits/borders, ships/trains/trade routes, explosions/strikes, or a year/event banner.\n"
+            "   `geomap` JSON schema:\n"
+            "   {\n"
+            '     "engine": "geomap", "theme": "oldatlas",\n'
+            '     "camera": {"centerA": [lng1, lat1], "centerB": [lng2, lat2], "zoomA": 4.2, "zoomB": 5.4, "pitch": 32, "bearing": 0},\n'
+            '     "banner": {"tab": "YEAR_OR_TAG", "title": "SHORT TITLE", "sub": "Short subtitle"},\n'
+            '     "layers": [\n'
+            '       {"kind": "line", "anim": "draw", "start": 0.3, "duration": 2.2, "geom": {"type": "LineString", "coordinates": [[lng1, lat1], [lng2, lat2]]}, "style": {"color": "#b91c1c", "width": 5, "dash": "solid", "arrow": true, "glow": true}},\n'
+            '       {"kind": "point", "anim": "pop", "start": 0.4, "duration": 0.8, "geom": {"type": "Point", "coordinates": [lng, lat]}, "style": {"marker": "pin", "color": "#b91c1c", "size": 1.3, "effect": "pulse", "label": "PLACE NAME"}},\n'
+            '       {"kind": "label", "anim": "typewriter", "start": 0.5, "duration": 1.2, "geom": {"type": "Point", "coordinates": [lng, lat]}, "style": {"text": "REGION NAME", "size": 24, "color": "#fff8eb", "halo": "#2b1d12", "weight": 800, "upper": true}}\n'
+            "     ]\n"
+            "   }\n"
+            "   Note: `centerA` and `centerB` MUST differ slightly and `zoomB > zoomA` so the 3D camera visibly sweeps/zooms!\n\n"
+            "3. Choose `mapcast` whenever the visual highlights/compares whole modern countries or national data.\n"
+            "   `mapcast` JSON schema:\n"
+            "   {\n"
+            '     "engine": "mapcast", "basemap": "paper", "camera": "fly" | "zoom-in" | "globe",\n'
+            '     "effects": {"grade": "muted", "vignette": 0.45, "borders": true},\n'
+            '     "highlights": [{"country": "Botswana", "label": "BOTSWANA", "style": "solid", "color": "#1D4ED8", "capital": true}]\n'
+            "   }\n"
+            "   CRITICAL for `mapcast`: `country` MUST be a real modern Natural Earth country name (e.g. 'Botswana', 'Zimbabwe', 'South Africa', 'Taiwan', 'Philippines', 'United Kingdom'), NEVER a vague region like 'Southern Africa' or 'Zululand' (put historical/regional names in `label` instead!). NEVER use `camera: \"static\"` or `\"push-in\"`; always use `\"fly\"` (2+ countries), `\"zoom-in\"` (1 country), or `\"globe\"`."
+        )
+        user_prompt = (
+            f"Scene ID: #{scene.scene_id} (Duration: {dur:.2f}s)\n"
+            f"Visual Style: {style_name}\n"
+            f"Story Context: {(story_context or '')[:600]}\n"
+            f"Spoken Narration: {scene.narration_excerpt}\n"
+            f"Visual Subject: {scene.visual_subject}\n"
+            f"Visual Description: {scene.visual_description}\n"
+            f"Environment: {scene.environment}\n\n"
+            "Direct the exact JSON spec for this map scene now."
+        )
+        try:
+            raw = engine.generate_text(
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+                temperature=0.2,
+                max_tokens=900,
+            )
+            parsed = engine.repair_and_parse_json(raw)
+            if isinstance(parsed, dict) and parsed.get("engine") in ("mapcast", "geomap"):
+                return cls.normalize_map_spec(parsed, scene)
+        except Exception as e:
+            print(f"[MapEngine] Groq map direction fallback for scene #{scene.scene_id}: {e}")
+        return cls.infer_map_spec(scene)
 
     @classmethod
     def _prepare_spec(cls, scene: VisualScene, width: int, height: int, fps: int) -> Dict[str, Any]:
@@ -358,6 +497,7 @@ class MapEngine:
 
         done = cached_count
         total = len(map_scenes)
+        log_lines: List[str] = []
         try:
             proc = subprocess.Popen(
                 ["node", str(RUNNER_SCRIPT), "--manifest", str(manifest_path)],
@@ -384,10 +524,13 @@ class MapEngine:
                         if progress_callback:
                             progress_callback(done, total, f"Rendered map animation {done}/{total} (Scene #{sid})")
                 except json.JSONDecodeError:
-                    pass
+                    log_lines.append(line)
+                    if len(log_lines) > 25:
+                        log_lines.pop(0)
             ret = proc.wait(timeout=max(300, len(jobs) * 180))
             if ret != 0:
-                raise RuntimeError(f"Batch map render exited with code {ret}")
+                tail = " | ".join(log_lines[-6:])
+                raise RuntimeError(f"Batch map render exited with code {ret}" + (f": {tail}" if tail else ""))
         finally:
             manifest_path.unlink(missing_ok=True)
 

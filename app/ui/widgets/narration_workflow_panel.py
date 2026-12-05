@@ -1057,6 +1057,11 @@ class NarrationWorkflowPanel(QWidget):
                         self.json_path = str(c)
                         break
 
+        prev_map_meta = {
+            sc.scene_id: (sc.visual_modality, sc.map_spec)
+            for sc in (self.scenes or [])
+            if getattr(sc, "visual_modality", "cinematic_scene") == "tactical_map" or getattr(sc, "map_spec", None)
+        }
         total_audio_dur = self.narration.duration_seconds if self.narration else None
         try:
             self.scenes = align_visuals_with_timestamps(
@@ -1071,6 +1076,11 @@ class NarrationWorkflowPanel(QWidget):
                 narration=None,
                 total_audio_duration=total_audio_dur
             )
+
+        if prev_map_meta:
+            for sc in self.scenes:
+                if sc.scene_id in prev_map_meta:
+                    sc.visual_modality, sc.map_spec = prev_map_meta[sc.scene_id]
 
         self.lbl_align_stats.setText(f"✓ {len(self.scenes)} Visual Beats Aligned & Synchronized")
         self.lbl_align_stats.setStyleSheet("color: #FF4B4B; font-size: 11px; font-weight: 700; margin-left: 10px; background: transparent; border: none;")

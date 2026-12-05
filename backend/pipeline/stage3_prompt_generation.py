@@ -184,6 +184,22 @@ class Stage3PromptGeneration:
 
             target_maps_dir = Path(maps_dir) if maps_dir else Path("projects/maps_cache")
             w, h = MapEngine.dimensions_for_aspect(aspect_ratio)
+            if engine is not None:
+                story_ctx = ""
+                if story_intelligence and getattr(story_intelligence, "story_bible", None):
+                    story_ctx = str(story_intelligence.story_bible.get("logline", "") or "")
+                style_label = getattr(style_preset, "name", None) or visual_style_id
+                for idx, m_sc in enumerate(map_scenes, start=1):
+                    if force_regenerate or not m_sc.map_spec or m_sc.generation_status != "generated":
+                        if progress_callback:
+                            pct = round(2.0 + (idx / max(1, len(map_scenes))) * 5.0, 1)
+                            progress_callback(pct, f"Directing map animation {idx}/{len(map_scenes)} (Scene #{m_sc.scene_id}) via Groq...")
+                        m_sc.map_spec = MapEngine.direct_map_spec_with_llm(
+                            m_sc,
+                            story_context=story_ctx,
+                            style_name=style_label,
+                            engine=engine,
+                        )
             if MapEngine.is_available():
                 def _on_map_prog(done_cnt, total_cnt, msg):
                     if progress_callback:
