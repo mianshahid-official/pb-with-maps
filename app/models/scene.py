@@ -1,7 +1,7 @@
 """
 Data models for visual scenes, storyboard units, and continuity specifications.
 """
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -82,6 +82,8 @@ class VisualScene(BaseModel):
     framing_suggestion: Optional[str] = Field(default="", description="Recommended camera framing and angle")
     prompt: str = Field(default="", description="Full generated image generation prompt")
     image_path: Optional[str] = Field(default=None, description="Absolute path to generated image file on disk")
+    map_spec: Optional[Dict[str, Any]] = Field(default=None, description="Structured map animation spec for tactical_map scenes")
+    map_video_path: Optional[str] = Field(default=None, description="Absolute path to rendered map animation .mp4 on disk")
     continuity_tags: List[str] = Field(default_factory=list, description="Referenced recurring character/location/object tags")
     source_narrative_beat_ids: List[str] = Field(default_factory=list, description="IDs of source narrative beats")
     source_visual_beat_ids: List[str] = Field(default_factory=list, description="IDs of source visual beats")
@@ -101,6 +103,10 @@ class VisualScene(BaseModel):
     @property
     def visual_summary(self) -> str:
         return self.visual_subject
+
+    @property
+    def is_map_scene(self) -> bool:
+        return self.visual_modality == "tactical_map" or bool(self.map_spec) or bool(self.map_video_path)
 
     @model_validator(mode="after")
     def compute_and_verify_duration(self):

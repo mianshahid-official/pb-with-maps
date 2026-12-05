@@ -82,8 +82,13 @@ class StoryboardExporter:
         blocks = []
         for sc in scenes:
             narration_block = sc.narration_excerpt.strip() if sc.narration_excerpt else "[No spoken narration for this segment]"
-            raw_p = sc.prompt.strip() if sc.prompt else "[No prompt defined]"
-            prompt_block = cls.clean_prompt_single_line(raw_p) if raw_p != "[No prompt defined]" else raw_p
+            if sc.is_map_scene:
+                engine = (sc.map_spec or {}).get("engine", "mapcast").upper()
+                map_dest = sc.map_video_path or "Pending Map Render"
+                prompt_block = f"[MAP ANIMATION - {engine}] {map_dest}"
+            else:
+                raw_p = sc.prompt.strip() if sc.prompt else "[No prompt defined]"
+                prompt_block = cls.clean_prompt_single_line(raw_p) if raw_p != "[No prompt defined]" else raw_p
             block = (
                 f"IMAGE {sc.scene_id}\n"
                 f"START: {sc.start:.2f}\n"
@@ -155,9 +160,14 @@ class StoryboardExporter:
                 "visual_subject": sc.visual_subject,
                 "visual_purpose": sc.visual_purpose,
                 "framing_suggestion": sc.framing_suggestion,
+                "visual_modality": sc.visual_modality,
                 "prompt": sc.prompt,
                 "is_manually_edited": sc.is_manually_edited
             }
+            if sc.map_video_path:
+                img_entry["map_video_path"] = sc.map_video_path
+            if sc.map_spec:
+                img_entry["map_spec"] = sc.map_spec
             images_list.append(img_entry)
 
         return {
@@ -243,16 +253,21 @@ class StoryboardExporter:
         Generates clean prompts_only.txt:
         Each prompt is strictly on a single clean line (1 scene = 1 line), extracting the pure
         visual prompt starting directly from Scene 001. No thumbnail prompt.
+        Excludes tactical_map / map-animation scenes so only still-image prompts are exported/copied.
         Single batch for all prompts with 2-digit zero-padded numbering: '01 ', '02 ' ... '100 ', '137 '.
         """
         lines = []
-        for idx, sc in enumerate(scenes):
+        seq_idx = 0
+        for sc in scenes:
+            if sc.is_map_scene:
+                continue
             raw = sc.prompt.strip() if sc.prompt else (sc.visual_subject or "")
             clean_p = cls.clean_prompt_single_line(raw)
             # Remove any existing leading numbers or scene prefixes to prevent duplicate numbering
             clean_p = re.sub(r"^(?:scene\s*)?\d+[\.\:\s\-]+", "", clean_p, flags=re.IGNORECASE).strip()
             if clean_p:
-                prefix = f"{idx + 1:02d} "
+                seq_idx += 1
+                prefix = f"{seq_idx:02d} "
                 lines.append(f"{prefix}{clean_p}")
         return "\n".join(lines) + ("\n" if lines else "")
 

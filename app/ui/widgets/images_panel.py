@@ -415,6 +415,27 @@ class ImagesPanel(QWidget):
         self.auto_pace_btn.clicked.connect(self._on_ai_auto_pace)
         act_layout.addWidget(self.auto_pace_btn, 1)
 
+        self.render_maps_btn = QPushButton("🗺️ Render Pending Maps")
+        self.render_maps_btn.setFixedHeight(38)
+        self.render_maps_btn.setCursor(Qt.PointingHandCursor)
+        self.render_maps_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #222222;
+                color: #F3F4F6;
+                font-size: 12px;
+                font-weight: 700;
+                border: 1px solid #3A3A3A;
+                border-radius: 6px;
+                padding: 0 14px;
+            }
+            QPushButton:hover {
+                border-color: #E53935;
+                color: #FFFFFF;
+            }
+        """)
+        self.render_maps_btn.clicked.connect(self._on_render_pending_maps)
+        act_layout.addWidget(self.render_maps_btn)
+
         self.pace_status_hint = QLabel("• Auto-maps scene visuals to narration timestamps")
         self.pace_status_hint.setStyleSheet("font-size: 11px; color: #A0A0A0; font-weight: 500;")
         act_layout.addWidget(self.pace_status_hint)
@@ -438,6 +459,7 @@ class ImagesPanel(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Scene #", "Thumbnail", "Image Filename", "Start Time", "End Time", "Duration"]
         )
+        self.table.cellDoubleClicked.connect(self._on_table_double_clicked)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -690,12 +712,8 @@ class ImagesPanel(QWidget):
                 pass
 
         if not prompts_list and self.scenes:
-            prompts_list = [
-                s.prompt.strip() for s in self.scenes
-                if getattr(s, "prompt", None) and s.prompt.strip() and "[Planned Visual Shot" not in s.prompt
-            ]
-            if not prompts_list:
-                prompts_list = [s.visual_subject for s in self.scenes if getattr(s, "visual_subject", None)]
+            from app.core.export import StoryboardExporter
+            prompts_list = [ln.strip() for ln in StoryboardExporter.export_to_prompts_only(self.scenes).splitlines() if ln.strip()]
 
         if not prompts_list:
             QMessageBox.warning(
@@ -737,7 +755,7 @@ class ImagesPanel(QWidget):
             except Exception:
                 pass
         elif self.scenes:
-            prompts_count = len(self.scenes)
+            prompts_count = sum(1 for s in self.scenes if not s.is_map_scene)
 
         if prompts_count > 100:
             self._open_multi_account_hub()
@@ -1256,7 +1274,8 @@ class ImagesPanel(QWidget):
         if not self.image_files:
             # Try one last scan before giving up
             self._scan_images()
-        if not self.image_files:
+        has_maps = any(sc.is_map_scene for sc in (self.scenes or []))
+        if not self.image_files and not has_maps:
             QMessageBox.warning(
                 self,
                 "No Images Yet",
@@ -1332,13 +1351,23 @@ class ImagesPanel(QWidget):
                     new_s.prompt = old_s.prompt
                     new_s.visual_subject = old_s.visual_subject
                     new_s.visual_idea = old_s.visual_idea
+                    new_s.visual_modality = getattr(old_s, "visual_modality", "cinematic_scene")
+                    new_s.map_spec = getattr(old_s, "map_spec", None)
+                    new_s.map_video_path = getattr(old_s, "map_video_path", None)
+                    new_s.is_approved = getattr(old_s, "is_approved", False)
                 existing_scenes = realigned
 
-        # Authoritative 1-to-1 sync: Use AssetManager to bind images by exact scene number
-        if existing_scenes and self.images_folder:
+        # Authoritative 1-to-1 sync: Use AssetManager to bind images & map MP4s by exact scene order
+        if existing_scenes and (self.images_folder or has_maps):
             from app.core.asset_manager import AssetManager
-            bound_scenes, _ = AssetManager.auto_bind_images_to_scenes(existing_scenes, self.images_folder)
+            maps_dir = str(Path(self._project_dir) / "maps") if self._project_dir else None
+            bound_scenes, _ = AssetManager.auto_bind_images_to_scenes(
+                existing_scenes,
+                self.images_folder or "",
+                maps_folder=maps_dir,
+            )
             scenes = bound_scenes
+            time_per_image = duration / float(max(1, len(scenes)))
         else:
             # Fallback: create fresh scenes from scanned images paced evenly across audio
             video_images = self.image_files
@@ -1383,13 +1412,18 @@ class ImagesPanel(QWidget):
             thumb_lbl = QLabel()
             thumb_lbl.setFixedSize(50, 45)
             thumb_lbl.setAlignment(Qt.AlignCenter)
-            if sc.image_path and Path(sc.image_path).exists():
+            if sc.map_video_path and Path(sc.map_video_path).exists():
+                thumb_lbl.setText("🗺 MAP")
+                thumb_lbl.setStyleSheet("color: #E53935; font-weight: bold; font-size: 10px; background: #1A1414; border-radius: 4px;")
+                fname = f"🗺 {Path(sc.map_video_path).name}"
+            elif sc.image_path and Path(sc.image_path).exists():
                 pix = QPixmap(sc.image_path)
                 if not pix.isNull():
                     thumb_lbl.setPixmap(pix.scaled(50, 45, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                fname = Path(sc.image_path).name
+            else:
+                fname = "🗺 Pending Map" if sc.is_map_scene else "N/A"
             self.table.setCellWidget(s_idx, 1, thumb_lbl)
-
-            fname = Path(sc.image_path).name if sc.image_path else "N/A"
             self.table.setItem(s_idx, 2, QTableWidgetItem(fname))
 
             it_st = QTableWidgetItem(f"{sc.start:.2f}s")
@@ -1403,6 +1437,50 @@ class ImagesPanel(QWidget):
             it_dur = QTableWidgetItem(f"{sc.duration:.2f}s")
             it_dur.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(s_idx, 5, it_dur)
+
+    def _on_table_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self.scenes):
+            sc = self.scenes[row]
+            if sc.map_video_path and Path(sc.map_video_path).exists():
+                import os
+                os.startfile(sc.map_video_path)
+            elif sc.image_path and Path(sc.image_path).exists():
+                import os
+                os.startfile(sc.image_path)
+
+    def _on_render_pending_maps(self):
+        if not self.scenes:
+            QMessageBox.information(self, "No Scenes", "Load or generate storyboard scenes first.")
+            return
+        pending = [
+            s for s in self.scenes
+            if s.is_map_scene and not (s.map_video_path and Path(s.map_video_path).exists())
+        ]
+        if not pending:
+            QMessageBox.information(self, "Maps Ready", "All map animation scenes are already rendered.")
+            return
+        from app.core.map_engine import MapEngine
+        if not MapEngine.is_available():
+            QMessageBox.warning(self, "MapEngine Unavailable", "Node.js, FFmpeg, or app/engines/mapcast is missing.")
+            return
+        maps_dir = (Path(self._project_dir) / "maps") if self._project_dir else Path("projects/maps_cache")
+        self.render_maps_btn.setEnabled(False)
+        self.sync_progress.setVisible(True)
+        self.sync_progress.setRange(0, len(pending))
+        self.sync_progress.setValue(0)
+        try:
+            def _prog(done, _tot, msg):
+                self.sync_progress.setValue(done)
+                self.pace_status_hint.setText(msg)
+                QApplication.processEvents()
+            rendered = MapEngine.render_all_map_scenes(pending, maps_dir, progress_callback=_prog)
+            self._populate_table()
+            self.pace_status_hint.setText(f"• Rendered {rendered} map animation(s)")
+        except Exception as e:
+            QMessageBox.critical(self, "Map Render Error", str(e))
+        finally:
+            self.render_maps_btn.setEnabled(True)
+            self.sync_progress.setVisible(False)
 
     def _on_proceed_to_deliverables(self):
         if self.scenes:

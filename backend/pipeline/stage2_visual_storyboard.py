@@ -347,6 +347,9 @@ RULES:
 4. Maintain continuity of location, wardrobe, lighting, and characters with neighbouring lines unless the narration shifts.
 5. NEVER include written text instructions, speech bubbles, split panels, or art-style/medium words (no "photorealistic", "3D", "cartoon", "illustration").
 6. Keep visual_description to 2-3 vivid present-tense sentences (35-65 words).
+7. Map Modality ("tactical_map"): Set "visual_modality": "tactical_map" ONLY when the line genuinely depicts macro geography, borders, countries, seas, offshore oil/gas fields, pipelines/railways/routes, naval voyages, battlefronts, or macro resource/economic comparisons (NEVER for indoor rooms, portraits, or dialogue; avoid >2 consecutive map scenes). When "tactical_map", also include "map_spec":
+   - Use "engine": "mapcast" (basemap "paper") for country highlights, split borders, globe dives, flights, or data choropleths. Never label all of Russia as "SIBERIA"; use "RUSSIA\\n(Siberia)" or highlight regional oblasts.
+   - Use "engine": "geomap" (theme "oldatlas") for animated pipelines/routes ("line"), 3D vehicles ("model3d"), blasts ("strike"), advancing fronts ("capture"), or bar/counter charts ("chart") with a "banner": {"tab": "YEAR", "title": "...", "sub": "..."}. For open-sea/offshore points, set camera.offshore=true, zoomA/zoomB in 5.5-6.0 so neighboring coastlines remain visible, and add a dashed distance line.
 
 CONTEXT BEFORE (read-only, do not output):
 {ctx_before}
@@ -358,7 +361,7 @@ CONTEXT AFTER (read-only, do not output):
 {ctx_after}
 
 Return ONLY a JSON array of objects, one per target line:
-[{{"scene_id": "001", "environment": "exact Bible location or specific setting", "characters": ["Bible character name if present"], "visual_subject": "short concrete subject", "visual_idea": "one-line visual concept", "visual_description": "concrete present-tense visual scene", "camera_framing": "shot type & angle"}}]"""
+[{{"scene_id": "001", "environment": "exact Bible location or specific setting", "characters": ["Bible character name if present"], "visual_subject": "short concrete subject", "visual_idea": "one-line visual concept", "visual_description": "concrete present-tense visual scene", "camera_framing": "shot type & angle", "visual_modality": "cinematic_scene", "map_spec": null}}]"""
 
         raw = engine.generate_text(
             prompt=user_prompt,
@@ -387,6 +390,10 @@ Return ONLY a JSON array of objects, one per target line:
                     raw_chars = item.get("characters") or []
                     if isinstance(raw_chars, str):
                         raw_chars = [c.strip() for c in raw_chars.split(",") if c.strip()]
+                    raw_mod = str(item.get("visual_modality", "cinematic_scene")).strip().lower()
+                    mod = "tactical_map" if raw_mod == "tactical_map" else "cinematic_scene"
+                    raw_ms = item.get("map_spec")
+                    map_spec = raw_ms if (mod == "tactical_map" and isinstance(raw_ms, dict)) else None
                     out[sid] = {
                         "environment": str(item.get("environment", "")).strip(),
                         "characters": [str(c).strip() for c in raw_chars if str(c).strip()] if isinstance(raw_chars, list) else [],
@@ -394,6 +401,8 @@ Return ONLY a JSON array of objects, one per target line:
                         "visual_idea": str(item.get("visual_idea", "")).strip(),
                         "visual_description": str(item.get("visual_description", "")).strip(),
                         "camera_framing": str(item.get("camera_framing", "")).strip(),
+                        "visual_modality": mod,
+                        "map_spec": map_spec,
                     }
         return out
 
@@ -477,4 +486,8 @@ Return ONLY a JSON array of objects, one per target line:
                 scene.visual_description = data["visual_description"]
             if data.get("camera_framing"):
                 scene.composition = data["camera_framing"]
+            if data.get("visual_modality") == "tactical_map":
+                scene.visual_modality = "tactical_map"
+                if data.get("map_spec"):
+                    scene.map_spec = data["map_spec"]
 

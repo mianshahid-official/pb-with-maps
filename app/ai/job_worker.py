@@ -71,6 +71,7 @@ class CloudJobWorker(QThread):
         analysis: Optional[StoryAnalysis] = None,
         bibles: Optional[Dict[str, Any]] = None,
         project_dir: Optional[str] = None,
+        retry_failed_only: bool = False,
         parent=None
     ):
         super().__init__(parent)
@@ -84,6 +85,7 @@ class CloudJobWorker(QThread):
         self.analysis = analysis
         self.bibles = bibles
         self.project_dir = project_dir
+        self.retry_failed_only = retry_failed_only
         self._is_cancelled = False
         self.job_id = f"job_{uuid.uuid4().hex[:8]}"
 
@@ -250,17 +252,45 @@ class CloudJobWorker(QThread):
                     total_scenes_target=total_scenes
                 ))
 
-            final_scenes = Stage3PromptGeneration.execute(
-                storyboard=planned_scenes,
-                story_intelligence=story_intel,
-                style_preset=style_preset,
-                visual_style_id=self.request.visual_style_id,
-                custom_style=self.request.custom_style,
-                batch_size=batch_size,
-                engine=engine,
-                progress_callback=_on_prompt_batch_progress,
-                allow_partial=True
-            )
+            from pathlib import Path
+            maps_dir = (Path(self.project_dir) / "maps") if self.project_dir else None
+
+            if self.retry_failed_only:
+                from app.ui.widgets.prompt_grid import PromptGridWidget
+                target_subset = [s for s in planned_scenes if PromptGridWidget.is_failed_or_incomplete_scene(s)]
+                if target_subset:
+                    updated_subset = Stage3PromptGeneration.execute(
+                        storyboard=target_subset,
+                        story_intelligence=story_intel,
+                        style_preset=style_preset,
+                        visual_style_id=self.request.visual_style_id,
+                        custom_style=self.request.custom_style,
+                        aspect_ratio=self.request.aspect_ratio,
+                        batch_size=batch_size,
+                        engine=engine,
+                        progress_callback=_on_prompt_batch_progress,
+                        force_regenerate=True,
+                        allow_partial=True,
+                        maps_dir=maps_dir,
+                    )
+                    by_id = {s.scene_id: s for s in updated_subset}
+                    final_scenes = [by_id.get(s.scene_id, s) for s in planned_scenes]
+                else:
+                    final_scenes = planned_scenes
+            else:
+                final_scenes = Stage3PromptGeneration.execute(
+                    storyboard=planned_scenes,
+                    story_intelligence=story_intel,
+                    style_preset=style_preset,
+                    visual_style_id=self.request.visual_style_id,
+                    custom_style=self.request.custom_style,
+                    aspect_ratio=self.request.aspect_ratio,
+                    batch_size=batch_size,
+                    engine=engine,
+                    progress_callback=_on_prompt_batch_progress,
+                    allow_partial=True,
+                    maps_dir=maps_dir,
+                )
             self.scenes_streamed.emit(list(final_scenes))
 
             error_count = sum(1 for s in final_scenes if getattr(s, "generation_status", "") == "error" or not (s.prompt and s.prompt.strip()))
@@ -317,10 +347,12 @@ class SceneRegenerateWorker(QThread):
         request: Optional[SceneRegenerateRequest] = None,
         api_key: Optional[str] = None,
         auth_token: Optional[str] = None,
+        maps_dir: Optional[str] = None,
         parent=None
     ):
         super().__init__(parent)
         self.request = request
+        self.maps_dir = maps_dir
 
     def run(self):
         if not self.request:
@@ -328,6 +360,25 @@ class SceneRegenerateWorker(QThread):
             return
 
         try:
+            if self.request.scene.is_map_scene:
+                from pathlib import Path
+                from app.core.map_engine import MapEngine
+
+                target_maps_dir = Path(self.maps_dir) if self.maps_dir else Path("projects/maps_cache")
+                sc_copy = self.request.scene.model_copy(deep=True)
+                mp4_path = MapEngine.render_scene_map(sc_copy, target_maps_dir, force=True)
+                eng = (sc_copy.map_spec or {}).get("engine", "mapcast").upper()
+                sc_copy.prompt = f"[MAP ANIMATION - {eng}] {sc_copy.visual_subject}"
+                sc_copy.map_video_path = mp4_path
+                sc_copy.generation_status = "generated"
+                sc_copy.is_validated = True
+                resp = SceneRegenerateResponse(
+                    scene_id=sc_copy.scene_id,
+                    prompt=sc_copy.prompt,
+                    scene=sc_copy,
+                )
+                self.regenerate_completed.emit(resp)
+                return
             raw_model = getattr(self.request, "model_name", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
             model_name = "qwen/qwen3.8-27b" if "qwen3-30b" in raw_model.lower() else raw_model
             engine = GroqInferenceEngine(model_name=model_name)
@@ -352,15 +403,31 @@ class SceneRegenerateWorker(QThread):
                     system_instructions=self.request.custom_style or ""
                 )
 
+            from backend.pipeline.stage1_story_intelligence import StoryIntelligence
+            story_intel = None
+            if getattr(self.request, "bibles", None):
+                b = self.request.bibles
+                story_intel = StoryIntelligence(
+                    story_summary=b.get("story_summary", self.request.story_summary or ""),
+                    characters=b.get("characters", []),
+                    environments=b.get("environments", []),
+                    objects_and_props=b.get("objects_and_props", []),
+                    visual_style_bible=b.get("visual_style_bible", {}),
+                )
+
             regenerated = Stage3PromptGenerator.regenerate_single_scene(
                 engine=engine,
                 scene=self.request.scene,
+                story_intelligence=story_intel,
                 story_summary=self.request.story_summary or "",
                 subject_preset=subject_preset,
                 style_preset=style_preset,
                 custom_subject=self.request.custom_subject,
                 custom_style=self.request.custom_style,
-                continuity=self.request.continuity
+                aspect_ratio=getattr(self.request, "aspect_ratio", "16:9"),
+                continuity=self.request.continuity,
+                model=model_name,
+                maps_dir=self.maps_dir,
             )
 
             resp = SceneRegenerateResponse(
@@ -368,6 +435,7 @@ class SceneRegenerateWorker(QThread):
                 visual_subject=regenerated.visual_subject,
                 prompt=regenerated.prompt,
                 framing_suggestion=regenerated.framing_suggestion,
+                scene=regenerated,
                 is_valid=True
             )
             self.regenerate_completed.emit(resp)

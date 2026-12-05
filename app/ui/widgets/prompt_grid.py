@@ -259,6 +259,24 @@ class PromptCardWidget(QFrame):
         mod_lbl.setStyleSheet(f"background-color: {bg}; color: {fg}; font-size: 9px; font-weight: 800; padding: 2px 6px; border-radius: 3px; border: 1px solid {fg};")
         hdr.addWidget(mod_lbl)
 
+        # Toggle Map <-> Image modality
+        toggle_txt = "⇄ Image" if self.scene.is_map_scene else "⇄ Map"
+        toggle_btn = QPushButton(toggle_txt)
+        toggle_btn.setFixedHeight(20)
+        toggle_btn.setCursor(Qt.PointingHandCursor)
+        toggle_btn.setToolTip("Switch this scene between Still Image and Map Animation")
+        toggle_btn.setStyleSheet("background-color: #1F1F1F; color: #D1D5DB; font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: 3px; border: 1px solid #333333;")
+        toggle_btn.clicked.connect(self._on_toggle_modality)
+        hdr.addWidget(toggle_btn)
+
+        if self.scene.is_map_scene and getattr(self.scene, "map_video_path", None) and Path(self.scene.map_video_path).exists():
+            prev_btn = QPushButton("🗺️ Play")
+            prev_btn.setFixedHeight(20)
+            prev_btn.setCursor(Qt.PointingHandCursor)
+            prev_btn.setStyleSheet("background-color: #1F1515; color: #FF7070; font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: 3px; border: 1px solid #E53935;")
+            prev_btn.clicked.connect(self._on_preview_map)
+            hdr.addWidget(prev_btn)
+
         # Duration Pill (Dynamic AI pacing)
         dur_lbl = QLabel(f"{self.scene.duration:.2f}s")
         dur_lbl.setStyleSheet("""
@@ -539,6 +557,7 @@ class PromptGridWidget(QWidget):
     scene_updated = Signal(object)
     delete_requested = Signal(str)
     add_scene_requested = Signal()
+    retry_failed_requested = Signal()
     export_requested = Signal()
     open_file_requested = Signal()
     approve_requested = Signal()
@@ -705,9 +724,10 @@ class PromptGridWidget(QWidget):
         self.open_file_btn.clicked.connect(lambda: self.open_file_requested.emit())
         top_bar.addWidget(self.open_file_btn)
 
-        self.add_btn = QPushButton("➕ Add Scene")
-        self.add_btn.setFixedHeight(30)
-        self.add_btn.setStyleSheet(f"""
+        self.retry_failed_btn = QPushButton("🔄 Retry Failed Prompts")
+        self.retry_failed_btn.setFixedHeight(30)
+        self.retry_failed_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_failed_btn.setStyleSheet(f"""
             QPushButton {{
                 background-color: {COLOR_GLASS_SURFACE_2};
                 color: #FF4B4B;
@@ -718,13 +738,18 @@ class PromptGridWidget(QWidget):
                 font-weight: 700;
             }}
             QPushButton:hover {{
-                background-color: rgba(229, 57, 53, 0.15);
-                border-color: #E53935;
+                background-color: #E53935;
+                border-color: #FF4B4B;
                 color: #FFFFFF;
             }}
+            QPushButton:disabled {{
+                background-color: #1A1A1A;
+                color: #555555;
+                border-color: #2A2A2A;
+            }}
         """)
-        self.add_btn.clicked.connect(lambda: self.add_scene_requested.emit())
-        top_bar.addWidget(self.add_btn)
+        self.retry_failed_btn.clicked.connect(lambda: self.retry_failed_requested.emit())
+        top_bar.addWidget(self.retry_failed_btn)
 
         root.addLayout(top_bar)
 
@@ -845,6 +870,33 @@ class PromptGridWidget(QWidget):
         self._spinner_timer.stop()
         self.live_progress_panel.setVisible(False)
 
+    @staticmethod
+    def is_failed_or_incomplete_scene(sc: VisualScene) -> bool:
+        """Returns True if a scene failed generation, was rate-limit skipped, or fell back to a 1-line stub."""
+        if getattr(sc, "generation_status", "") == "error":
+            return True
+        if sc.is_map_scene:
+            return not (getattr(sc, "map_video_path", None) and Path(sc.map_video_path).exists())
+        p = (sc.prompt or "").strip()
+        if not p:
+            return True
+        if p.startswith(("[Prompt Generation Skipped", "[Planned Visual")):
+            return True
+        if "Rendered in " in p and p.endswith("visual aesthetic.") and len(p.split()) < 45:
+            return True
+        return False
+
+    def _update_retry_failed_btn(self):
+        if not hasattr(self, "retry_failed_btn"):
+            return
+        failed_cnt = sum(1 for s in self.scenes if self.is_failed_or_incomplete_scene(s))
+        if failed_cnt > 0:
+            self.retry_failed_btn.setText(f"🔄 Retry Failed ({failed_cnt})")
+            self.retry_failed_btn.setEnabled(True)
+        else:
+            self.retry_failed_btn.setText("🔄 Retry Failed (0)")
+            self.retry_failed_btn.setEnabled(False)
+
     def load_scenes(self, scenes: List[VisualScene], force: bool = False):
         """Populates the grid with prompt cards for all scenes."""
         scenes = scenes or []
@@ -864,6 +916,7 @@ class PromptGridWidget(QWidget):
             return
         self.scenes = scenes
         self._update_batch_combo()
+        self._update_retry_failed_btn()
         self._rebuild_grid()
 
     def _update_batch_combo(self):
@@ -961,6 +1014,7 @@ class PromptGridWidget(QWidget):
             if card.scene.scene_id == updated_scene.scene_id:
                 card.update_scene(updated_scene)
                 break
+        self._update_retry_failed_btn()
 
     def _on_copy_all(self):
         if not self.scenes:
@@ -971,8 +1025,12 @@ class PromptGridWidget(QWidget):
         full_text = StoryboardExporter.export_to_prompts_only(self.scenes)
         copy_to_system_clipboard(full_text)
 
-        copied_cnt = len(self.scenes)
-        self.copy_all_btn.setText(f"✓ Copied {copied_cnt} Prompts!")
+        map_cnt = sum(1 for s in self.scenes if s.is_map_scene)
+        copied_cnt = len(self.scenes) - map_cnt
+        if map_cnt > 0:
+            self.copy_all_btn.setText(f"✓ Copied {copied_cnt} Prompts ({map_cnt} Maps Excluded)")
+        else:
+            self.copy_all_btn.setText(f"✓ Copied {copied_cnt} Prompts!")
         self.copy_all_btn.setStyleSheet("background-color: #222222; color: #FF4B4B; border: 1px solid #E53935; font-weight: bold; border-radius: 6px; padding: 0 12px; font-size: 11px;")
         QTimer.singleShot(2500, lambda: self.copy_all_btn.setText("📋 Copy All Prompts"))
 

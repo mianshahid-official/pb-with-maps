@@ -294,6 +294,9 @@ class AssetManager:
         images = []
         for file in sorted(path.iterdir(), key=natural_sort_key):
             if file.is_file() and file.suffix.lower() in IMAGE_EXTENSIONS:
+                fname_lower = file.name.lower()
+                if fname_lower.startswith(("000_thumb", "thumb", "cover")) or "thumbnail" in fname_lower:
+                    continue
                 images.append(file)
         return images
 
@@ -302,17 +305,21 @@ class AssetManager:
         cls,
         scenes: List[VisualScene],
         images_folder: str,
-        has_batch_thumbnail: Optional[bool] = False
+        has_batch_thumbnail: Optional[bool] = False,
+        maps_folder: Optional[str] = None
     ) -> Tuple[List[VisualScene], int]:
         """
-        Matches images in images_folder to scenes based on scene ID numbers or sequential order.
-        Guarantees 100% accurate 1-to-1 matching and prevents descriptive prompt text numbers
-        from corrupting scene indices.
+        Matches images in images_folder to non-map scenes and binds rendered map MP4s
+        to tactical_map scenes in their exact narration durations.
+        When map scenes are excluded from copied prompts, sequential zip images (001..N)
+        are mapped 1-to-1 onto the N non-map scenes in order.
         Returns (updated_scenes, bound_count).
         """
-        image_files = cls.scan_folder_for_images(images_folder)
-        if not image_files or not scenes:
+        if not scenes:
             return scenes, 0
+
+        image_files = cls.scan_folder_for_images(images_folder) if images_folder else []
+        maps_dir = Path(maps_folder) if maps_folder else (Path(images_folder).parent / "maps" if images_folder else None)
 
         # Pass 1: Categorize into direct numbered files vs batch continuation files
         clean_map: Dict[int, Path] = {}
@@ -326,41 +333,66 @@ class AssetManager:
                 if num_val > 0:
                     clean_map[num_val] = img
 
-        # Pass 2: If we have continuation files (e.g. generated_images_..._001.png),
-        # map them with an offset corresponding to the highest clean image number if colliding
+        # Pass 2: Offset continuation batch files
         number_map: Dict[int, Path] = dict(clean_map)
         if batch_continuation:
             max_clean = max(clean_map.keys()) if clean_map else 0
             for b_img in batch_continuation:
                 sub_num = extract_scene_number_from_filename(b_img.name)
                 if sub_num > 0:
-                    if sub_num in clean_map:
-                        target_num = max_clean + sub_num
-                    else:
-                        target_num = sub_num
+                    target_num = (max_clean + sub_num) if sub_num in clean_map else sub_num
                     number_map[target_num] = b_img
+
+        ordered_images = [number_map[k] for k in sorted(number_map.keys())] if len(number_map) == len(image_files) and image_files else image_files
+        non_map_indices = [i for i, sc in enumerate(scenes) if not sc.is_map_scene]
+        has_map_scenes = len(non_map_indices) < len(scenes)
+        explicit_scene_ids = {f"scene_{sc.scene_id.lower()}" for sc in scenes}
+        has_explicit_scene_names = bool(image_files) and any(img.stem.lower() in explicit_scene_ids for img in image_files)
+        sequential_non_map_mode = has_map_scenes and bool(ordered_images) and not has_explicit_scene_names
 
         bound_count = 0
         updated_scenes = []
+        non_map_cursor = 0
 
         for i, sc in enumerate(scenes):
             sc_copy = sc.model_copy(deep=True)
-            scene_num = i + 1
-            try:
-                scene_id_num = int(re.findall(r"\d+", sc.scene_id)[-1])
-            except (IndexError, ValueError):
-                scene_id_num = scene_num
 
-            target_num = scene_id_num
+            # Map animation scene: bind rendered map .mp4 and never consume a still image
+            if sc_copy.is_map_scene:
+                resolved_mp4: Optional[Path] = None
+                if sc_copy.map_video_path and Path(sc_copy.map_video_path).exists():
+                    resolved_mp4 = Path(sc_copy.map_video_path)
+                elif maps_dir and maps_dir.exists():
+                    for cand in (maps_dir / f"scene_{sc_copy.scene_id}.mp4", maps_dir / f"{sc_copy.scene_id}.mp4"):
+                        if cand.exists():
+                            resolved_mp4 = cand
+                            break
+                if resolved_mp4:
+                    sc_copy.map_video_path = str(resolved_mp4.resolve())
+                    bound_count += 1
+                updated_scenes.append(sc_copy)
+                continue
 
-            # 1. Match by extracted number
-            if target_num in number_map:
-                sc_copy.image_path = str(number_map[target_num].resolve())
-                bound_count += 1
-            # 2. Sequential fallback if within list range
-            elif i < len(image_files):
-                sc_copy.image_path = str(image_files[i].resolve())
-                bound_count += 1
+            # Non-map still-image scene
+            if sequential_non_map_mode:
+                if non_map_cursor < len(ordered_images):
+                    sc_copy.image_path = str(ordered_images[non_map_cursor].resolve())
+                    bound_count += 1
+                    non_map_cursor += 1
+            else:
+                scene_num = i + 1
+                try:
+                    scene_id_num = int(re.findall(r"\d+", sc.scene_id)[-1])
+                except (IndexError, ValueError):
+                    scene_id_num = scene_num
+
+                if scene_id_num in number_map:
+                    sc_copy.image_path = str(number_map[scene_id_num].resolve())
+                    bound_count += 1
+                elif non_map_cursor < len(ordered_images):
+                    sc_copy.image_path = str(ordered_images[non_map_cursor].resolve())
+                    bound_count += 1
+                    non_map_cursor += 1
 
             updated_scenes.append(sc_copy)
 

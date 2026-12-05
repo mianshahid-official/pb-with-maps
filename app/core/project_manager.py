@@ -231,8 +231,14 @@ class ProjectManager:
                                 visual_subject=item.get("visual_subject", ""),
                                 visual_purpose=item.get("visual_purpose", ""),
                                 framing_suggestion=item.get("framing_suggestion", ""),
+                                visual_modality=item.get("visual_modality", "cinematic_scene"),
                                 prompt=item.get("prompt", ""),
+                                image_path=item.get("image_path"),
+                                map_spec=item.get("map_spec"),
+                                map_video_path=item.get("map_video_path"),
                                 is_manually_edited=item.get("is_manually_edited", False),
+                                is_approved=item.get("is_approved", False),
+                                generation_status=item.get("generation_status", "pending"),
                                 is_validated=True
                             )
                             scenes.append(scene_obj)

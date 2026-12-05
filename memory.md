@@ -67,7 +67,40 @@
     - Macro/Geography (`mapcast` `paper` + `mono`): `#037` Divided split map (Norway vs. Russia), `#057` Historical map of Scandinavia, `#073` Baltic Sea map, `#094` Global oil map (`globe`/`data`), `#107` Soviet oil map.
     - Routes/3D/Events/Charts (`Video-GeoMap-Animator` `oldatlas` + `oldfilm`): `#020` Siberian pipeline construction (`line` draw), `#038` Oil derrick explosion (`strike`), `#093` Early oil tanker (`model3d` `builtin:tanker` along sea path), `#004`/`#005`/`#041` Sovereign wealth fund ledger (`chart`/counter).
 - **Completed Render (2026-12-05):** `map_experiments/outputs/06_norway_russia_oil_hybrid.mp4` — 9-scene hybrid video (`1280x720`, `24fps`, `47.1s`) from `Picture_two_neighboring_northern_20261202_1136` combining `mapcast` (`paper` + `muted`) and `Video-GeoMap-Animator` (`oldatlas` + `oldfilm` + `newsbox` banners), unified with warm archival color balance (no torn edges, no heavy black dots).
-  - **Repo Push (2026-12-05):** Pushed workspace (with `map_experiments/` + `memory.md`, app code untouched) to `https://github.com/mianshahid-official/pb-with-maps.git` (`pb-with-maps/main`), and replaced `README.md` with `coming soon`.
+  - **Architecture & Folder Placement (2026-12-05 — Production Integration):**
+  - Deleted `map_experiments/` and moved the two required map engines into the app's own structure:
+    - `app/engines/mapcast/` — Headless CLI/Node/Playwright renderer for macro geography (`globe`, `fly`, `push-in`, `paper` basemap, `data` choropleths).
+    - `app/engines/geomap/` — Browser/Playwright WebGL+WebCodecs renderer (`Video-GeoMap-Animator`) for `oldatlas` + `oldfilm` + `newsbox` banners, animated routes/pipelines, 3D models, strikes, and charts.
+  - **Pipeline Integration Design (No one-off `.mjs` scripts):**
+    - **Stage 2 (Storyboard / Gemini):** Classify map-worthy scenes (`VisualScene.visual_modality = "tactical_map"`) and emit structured `map_spec` JSON (engine: `mapcast` or `geomap`, places/coords, duration, `newsbox` banner, offshore distance-line rule, `RUSSIA\n(Siberia)` sub-region rule).
+    - **Stage 3 (Studio / Assets):** Skip still-image prompt generation for `tactical_map` scenes; instead, a single generic Python+Node/Playwright runner (`app/core/map_engine.py` + `app/engines/render_map_scene.mjs`) renders `projects/<id>/maps/scene_<id>.mp4` directly from each scene's `map_spec`.
+    - **Stage 4 (`app/core/video_renderer.py`):** When a scene has a rendered map `.mp4` (instead of a still `.png`), scale/trim/normalize it to target FPS & resolution and splice it seamlessly with the Ken Burns image clips, transitions, audio, and 150% karaoke subtitles.
+  - **GitHub:** Holding on pushing to GitHub for now per user instruction.
+- **Implementation Completed & Verified (2026-12-05):**
+  - `app/models/scene.py`: Added `map_spec`, `map_video_path`, and `is_map_scene` property on `VisualScene`.
+  - `app/engines/render_map_scene.mjs` + `app/core/map_engine.py`: Single generic map runner (`mapcast` + `geomap` with ephemeral local server, `oldatlas` + `oldfilm` + `newsbox` banners, `RUSSIA\n(Siberia)` & offshore zoom guards).
+  - `app/ai/narration_worker.py`: `BatchPromptGenerationWorker` routes `is_map_scene` items to `MapEngine.render_scene_map(...)` and skips Groq image-prompt expansion for them.
+  - `app/core/export.py` & `app/ui/widgets/prompt_grid.py`: `export_to_prompts_only` & `Copy All Prompts` exclude all map-animation scenes and re-number only still-image prompts (`01 `, `02 `, ...).
+  - `app/core/asset_manager.py` & `app/ui/widgets/images_panel.py`: `auto_bind_images_to_scenes` binds `map_video_path` to map scenes and maps sequential zip images 1-to-1 onto non-map scenes; UI displays `🗺 MAP` badge.
+  - `app/core/video_renderer.py`: `render_video_sync` splices map `.mp4` segments alongside Ken Burns image segments with transitions, audio, and karaoke subtitles.
+  - **Tests:** `python -m pytest tests/test_map_pipeline.py tests/test_4stage_pipeline.py -v` -> **12 passed in 7.94s**.
+  - **Backup ZIP:** Created `promptbeast_with_maps_backup_20261205.zip` (clean source + `app/engines/`, excluding `node_modules/`, `.git/`, `projects/`, API keys) for expert review; prepared expert review brief.
+  - **Expert Review Fixes Implemented (2026-12-05):**
+    - Wired `is_map_scene` into `Stage3PromptGeneration.execute`, `CloudJobWorker`, and `SceneRegenerateWorker` (`MainWindow._on_retry_single_scene`), passing `maps_dir = <project_dir>/maps` and aspect dimensions.
+    - Restored `visual_modality`, `map_spec`, `map_video_path`, `image_path`, `is_approved`, `generation_status` in `ProjectManager.load_project()`.
+    - Excluded `000_thumb*`/`thumb*`/`cover*` in `AssetManager.scan_folder_for_images()`, preserved map metadata in `ImagesPanel._on_ai_auto_pace()` duration healing, and added map handling in `Stage4RenderingManager`.
+    - Snapped `VideoRenderer.render_video_sync()` segment durations to cumulative frame indices (`round(sc.end * fps)`) + `format=yuv420p` + `bt709`/`tv` color range across map and image `.ts` segments.
+    - Upgraded `Stage2VisualStoryboard._describe_scene_batch()` to emit `visual_modality` + `map_spec`, replaced `MapEngine` substring checks with `\b...\b` regexes + indoor negative guard, added SHA-256 spec-hash caching, `CREATE_NO_WINDOW`, and `--manifest` batch Playwright mode in `render_map_scene.mjs`.
+    - Added `⇄ Map / Image` toggle + `🗺️ Play` button on Studio `PromptCardWidget`, and `🗺️ Render Pending Maps` + double-click preview in `ImagesPanel`.
+    - **Tests:** `python -m pytest tests/test_map_pipeline.py tests/test_4stage_pipeline.py -v` -> **15 passed in 6.14s**.
+    - **Backup ZIP:** Rebuilt `promptbeast_with_maps_backup_20261205.zip` (also excluding `user_settings.json` / API keys).
+- **Retry & Single-Scene Fixes Completed (2026-12-05):**
+  - Routed `Stage3PromptGenerator.regenerate_single_scene()` (`backend/pipeline/stage3_prompt_generation.py`) through full-Bible Stage 3 `execute()` (180–220w + Groq key rotation + `repair_and_parse_json`) and removed the silent 1-line fallback (now raises `RuntimeError` and keeps `generation_status = "error"`).
+  - Updated `SceneRegenerateRequest` (`app/ai/schemas.py`), `SceneRegenerateWorker` (`app/ai/job_worker.py`), and `MainWindow._on_retry_single_scene()` (`app/ui/main_window.py`) to pass `bibles` and `aspect_ratio`.
+  - Replaced `➕ Add Scene` in `PromptGridWidget` (`app/ui/widgets/prompt_grid.py`) with `🔄 Retry Failed (N)` (`retry_failed_requested` -> `MainWindow._on_retry_failed_prompts()` -> `CloudJobWorker(..., retry_failed_only=True)`), retrying ONLY error/skipped/1-line-stub scenes without touching already-generated ones.
+  - **Tests:** `python -m pytest tests/test_map_pipeline.py tests/test_4stage_pipeline.py -v` -> **17 passed in 4.76s**.
+  - **GitHub Push (2026-12-05):** Pushing integrated map animation pipeline, expert review fixes, and Retry Failed Prompts / single-scene retry fixes to `https://github.com/mianshahid-official/pb-with-maps.git` (`pb-with-maps/main`).
+  - **GitHub:** Holding on pushing to GitHub for now.
   - **Visual QA Rules (from user feedback):**
     - **Siberia / Sub-region labels:** Never label all of Russia as `SIBERIA`. Instead, use `RUSSIA\n(Siberia)` (or highlight only Siberian oblasts via `region` + city marker).
     - **Offshore / Open-ocean scenes:** Never zoom into blank ocean. Zoom out far enough (`5.5–6.0`) to keep neighboring coastlines/countries visible at the edges, and draw a distance line showing kilometers from the nearest country/coast to the offshore point (e.g., `~300 km from Norway`).

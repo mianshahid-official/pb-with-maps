@@ -116,6 +116,7 @@ class Stage3PromptGeneration:
         force_regenerate: bool = False,
         model: str = "qwen/qwen3.8-27b",
         allow_partial: bool = False,
+        maps_dir: Optional[Any] = None,
         **kwargs
     ) -> List[VisualScene]:
         """
@@ -168,13 +169,50 @@ class Stage3PromptGeneration:
             if force_regenerate or not s.is_approved:
                 scenes_to_process.append(s)
 
-        total_to_process = len(scenes_to_process)
-        if total_to_process == 0:
+        if not scenes_to_process:
             if progress_callback:
                 progress_callback(100.0, "All scenes are approved. No prompt regeneration needed.")
             return storyboard
 
-        # Process in batches. The batch size is derived from the engine's
+        # Partition map scenes from still-image scenes
+        map_scenes = [s for s in scenes_to_process if s.is_map_scene]
+        image_scenes = [s for s in scenes_to_process if not s.is_map_scene]
+
+        if map_scenes:
+            from pathlib import Path
+            from app.core.map_engine import MapEngine
+
+            target_maps_dir = Path(maps_dir) if maps_dir else Path("projects/maps_cache")
+            w, h = MapEngine.dimensions_for_aspect(aspect_ratio)
+            if MapEngine.is_available():
+                def _on_map_prog(done_cnt, total_cnt, msg):
+                    if progress_callback:
+                        pct = round(5.0 + (done_cnt / max(1, total_cnt)) * 15.0, 1)
+                        progress_callback(pct, msg)
+
+                MapEngine.render_all_map_scenes(
+                    map_scenes,
+                    target_maps_dir,
+                    width=w,
+                    height=h,
+                    fps=int(kwargs.get("map_fps", 24)),
+                    force=force_regenerate,
+                    progress_callback=_on_map_prog,
+                )
+            for m_sc in map_scenes:
+                eng = (m_sc.map_spec or {}).get("engine", "mapcast").upper()
+                m_sc.prompt = f"[MAP ANIMATION - {eng}] {m_sc.visual_subject}"
+                m_sc.is_validated = True
+                if not m_sc.map_video_path:
+                    m_sc.generation_status = "error" if not MapEngine.is_available() else m_sc.generation_status
+
+        total_to_process = len(image_scenes)
+        if total_to_process == 0:
+            if progress_callback:
+                progress_callback(100.0, "Map scenes rendered. No still-image prompts needed.")
+            return storyboard
+
+        # Process still-image scenes in batches. The batch size is derived from the engine's
         # effective output cap and the measured per-prompt cost, so a batch
         # always fits in the output budget (never truncate to fit).
         batch_sz = derive_stage3_batch_size(engine, batch_size)
@@ -183,7 +221,7 @@ class Stage3PromptGeneration:
         # Pass 1: Run through all batches. If a batch fails or is missing a scene,
         # skip/postpone it and continue generating subsequent batches.
         for b_idx in range(total_batches):
-            batch = scenes_to_process[b_idx * batch_sz : (b_idx + 1) * batch_sz]
+            batch = image_scenes[b_idx * batch_sz : (b_idx + 1) * batch_sz]
             batch_num = b_idx + 1
             pct = round(10.0 + (b_idx / total_batches) * 75.0, 1)
 
@@ -631,77 +669,34 @@ INSTRUCTIONS:
         if engine is None:
             engine = kwargs.get("engine") or GroqInferenceEngine(default_model=model)
 
-        system_prompt = load_image_prompt_system_prompt()
+        # Route through the full-Bible 180-220w Stage 3 pipeline (supports both map & image scenes)
+        result_scenes = cls.execute(
+            storyboard=[scene],
+            story_intelligence=story_intelligence,
+            style_preset=style_preset,
+            visual_style_id=target_style_id,
+            custom_style=custom_style,
+            aspect_ratio=aspect_ratio,
+            batch_size=1,
+            engine=engine,
+            force_regenerate=True,
+            model=model,
+            allow_partial=True,
+            maps_dir=kwargs.get("maps_dir"),
+        )
+        updated = result_scenes[0] if result_scenes else scene
+        p_txt = (updated.prompt or "").strip()
+        if (
+            getattr(updated, "generation_status", "") == "error"
+            or not p_txt
+            or p_txt.startswith(("[Prompt Generation Skipped", "[Planned Visual"))
+        ):
+            updated.generation_status = "error"
+            raise RuntimeError(f"Failed to regenerate Scene #{updated.scene_id} via Groq (rate limit or invalid JSON).")
 
-        char_summary = ""
-        env_summary = ""
-        if story_intelligence:
-            char_summary = "\n".join(
-                f"- {c.get('name')}: {c.get('physical_description', '')}. Wardrobe: {c.get('clothing_and_gear', '')}"
-                for c in story_intelligence.characters
-            )
-            env_summary = "\n".join(
-                f"- {e.get('name')}: {e.get('architectural_style', '')}. Atmosphere: {e.get('lighting_and_atmosphere', '')}"
-                for e in story_intelligence.environments
-            )
-
-        user_prompt = f"""AUTHORITATIVE USER-SELECTED VISUAL STYLE:
-Style Name: {style_name}
-Aspect Ratio: {aspect_ratio}
-
-STYLE DIRECTIVES:
-{style_instructions}
-
-PRODUCTION BIBLES:
-### Characters:
-{char_summary or 'No specific character entries.'}
-
-### Environments:
-{env_summary or 'No specific environment entries.'}
-
-GENERATE SINGLE SCENE PROMPT:
-Scene ID: {scene.scene_id}
-Narration: {scene.narration_excerpt}
-Visual Idea: {getattr(scene, 'visual_idea', '') or scene.visual_subject}
-Environment: {scene.environment}
-Camera Composition: {scene.composition}
-
-INSTRUCTIONS:
-1. Write simple, direct prose describing the shot, subject, environment, and lighting (2 to 4 continuous sentences).
-2. NO HEADINGS: Do NOT write '**Subject:**', '**Environment:**', etc.
-3. NO BULLET POINTS: Continuous sentences only.
-4. Return JSON with "prompt" and "negative_prompt".
-5. CHARACTER PRESENCE & EXCLUSION GUARD:
-   - ONLY include the main protagonist/hero if the scene's visual idea explicitly calls for them.
-   - If this scene depicts an ENVIRONMENT, OBJECT, VEHICLE, or EMPTY LOCATION, state: "Pure environment/object shot with NO characters or people present. Empty of people."
-   - If this scene depicts PASSENGERS, SURVIVORS, or CROWDS without the hero, state: "Background crowd/passengers only. The protagonist is NOT in this scene (he is located elsewhere); no character wearing the protagonist's red cap, hoodie, or messenger bag."
-   - For ZOMBIE / ENEMY scenes: NEVER depict the protagonist as a zombie or infected creature, and NEVER put the protagonist's signature clothes/gear on a zombie. State: "All figures are uniform background zombies. The protagonist is completely unharmed, safe elsewhere, and NOT in this shot; NO zombie wears the protagonist's red cap or hoodie."
-"""
-        try:
-            raw = engine.generate_text(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                temperature=0.35,
-                max_tokens=800
-            )
-            clean = raw.strip()
-            if clean.startswith("```"):
-                clean = re.sub(r"^```(?:json)?\s*", "", clean)
-                clean = re.sub(r"\s*```$", "", clean)
-
-            parsed = json.loads(clean)
-            p_text = parsed.get("prompt") or (parsed.get("scenes", [{}])[0].get("prompt") if "scenes" in parsed else "")
-            if p_text:
-                scene.prompt = sanitize_prompt_prose(str(p_text))
-                scene.generation_status = "generated"
-                scene.is_manually_edited = False
-                scene.is_validated = True
-        except Exception:
-            clean_idea = scene.visual_idea or scene.visual_subject or "Cinematic scene"
-            scene.prompt = sanitize_prompt_prose(f"{clean_idea}. Setting: {scene.environment or 'Story environment'}. Rendered in {style_name} visual aesthetic.")
-            scene.generation_status = "generated"
-
-        return scene
+        updated.is_manually_edited = False
+        updated.is_validated = True
+        return updated
 
 
 # Backwards compatibility alias for older code

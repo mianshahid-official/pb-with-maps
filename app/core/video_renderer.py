@@ -239,11 +239,13 @@ class VideoRenderer:
             if progress_callback:
                 progress_callback(5.0, "Preparing scene visual assets...")
 
-            # 1. Resolve image paths for all scenes, generating placeholders if necessary
-            prepared_images: List[str] = []
+            # 1. Resolve visual assets (map video MP4 or image path) for all scenes
+            prepared_assets: List[Tuple[str, str]] = []
             for i, sc in enumerate(scenes):
-                if sc.image_path and Path(sc.image_path).exists():
-                    prepared_images.append(sc.image_path)
+                if getattr(sc, "map_video_path", None) and Path(sc.map_video_path).exists():
+                    prepared_assets.append(("video", sc.map_video_path))
+                elif sc.image_path and Path(sc.image_path).exists():
+                    prepared_assets.append(("image", sc.image_path))
                 else:
                     placeholder_file = str(temp_dir / f"placeholder_{i+1:03d}.jpg")
                     cls.create_placeholder_image(
@@ -253,7 +255,7 @@ class VideoRenderer:
                         width=target_w,
                         height=target_h
                     )
-                    prepared_images.append(placeholder_file)
+                    prepared_assets.append(("image", placeholder_file))
 
             # 2. Memory-Safe Segmented Rendering (Immune to Out-Of-Memory and Windows CMD length limits)
             # Phase 1: Encode motion segments scene-by-scene (O(1) memory per scene)
@@ -263,54 +265,75 @@ class VideoRenderer:
             import random
             rng = random.Random(1337)
             trans_mode = getattr(cfg, "transition_style", TransitionStyle.RANDOM)
+            prev_end_frame = 0
 
-            for i, (sc, img_path) in enumerate(zip(scenes, prepared_images)):
-                dur = max(0.5, sc.duration)
-                zoom_filter = cls.build_zoompan_filter(
-                    motion=cfg.motion_preset,
-                    scene_index=i,
-                    duration_sec=dur,
-                    fps=fps,
-                    target_w=target_w,
-                    target_h=target_h,
-                    zoom_factor=cfg.motion_intensity
-                )
+            for i, (sc, (asset_kind, asset_path)) in enumerate(zip(scenes, prepared_assets)):
+                end_frame = max(prev_end_frame + 1, int(round(sc.end * fps))) if sc.end > 0 else (prev_end_frame + max(1, int(round(max(0.5, sc.duration) * fps))))
+                n_frames = max(1, end_frame - prev_end_frame)
+                exact_dur = n_frames / float(fps)
+                prev_end_frame = end_frame
+
+                if asset_kind == "video":
+                    base_filter = (
+                        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"format=yuv420p,setsar=1,fps={fps},"
+                        f"tpad=stop_mode=clone:stop_duration={exact_dur:.6f},"
+                        f"trim=duration={exact_dur:.6f},setpts=PTS-STARTPTS"
+                    )
+                else:
+                    zp = cls.build_zoompan_filter(
+                        motion=cfg.motion_preset,
+                        scene_index=i,
+                        duration_sec=exact_dur,
+                        fps=fps,
+                        target_w=target_w,
+                        target_h=target_h,
+                        zoom_factor=cfg.motion_intensity
+                    )
+                    base_filter = f"{zp},format=yuv420p,setsar=1"
 
                 # Dynamic Scene Transitions (Random, Dip to Black, Soft Fade, Flash)
                 trans_filter = ""
-                if trans_mode != TransitionStyle.CUT and dur >= 1.0:
+                if trans_mode != TransitionStyle.CUT and exact_dur >= 1.0:
                     chosen = trans_mode
                     if trans_mode == TransitionStyle.RANDOM:
                         chosen = rng.choice(["dip_black", "soft_fade", "soft_flash", "cut"])
 
-                    fade_dur = min(0.35, dur * 0.25)
+                    fade_dur = min(0.35, exact_dur * 0.25)
+                    fade_out_st = max(0.0, exact_dur - fade_dur)
                     if chosen == "dip_black" or chosen == TransitionStyle.DIP_TO_BLACK:
                         if i > 0:
-                            trans_filter = f"fade=t=in:st=0:d={fade_dur:.3f}:color=black,fade=t=out:st={dur-fade_dur:.3f}:d={fade_dur:.3f}:color=black"
+                            trans_filter = f"fade=t=in:st=0:d={fade_dur:.3f}:color=black,fade=t=out:st={fade_out_st:.3f}:d={fade_dur:.3f}:color=black"
                         else:
-                            trans_filter = f"fade=t=out:st={dur-fade_dur:.3f}:d={fade_dur:.3f}:color=black"
+                            trans_filter = f"fade=t=out:st={fade_out_st:.3f}:d={fade_dur:.3f}:color=black"
                     elif chosen == "soft_fade" or chosen == TransitionStyle.CROSSFADE:
                         if i > 0:
                             trans_filter = f"fade=t=in:st=0:d={fade_dur:.3f}:color=black"
                     elif chosen == "soft_flash":
                         if i > 0:
-                            flash_d = min(0.18, dur * 0.15)
+                            flash_d = min(0.18, exact_dur * 0.15)
                             trans_filter = f"fade=t=in:st=0:d={flash_d:.3f}:color=white@0.6"
 
-                full_filter = f"{zoom_filter},{trans_filter}" if trans_filter else zoom_filter
+                full_filter = f"{base_filter},{trans_filter}" if trans_filter else base_filter
 
                 seg_file = temp_dir / f"seg_{i:04d}.ts"
-                seg_cmd = [
-                    "ffmpeg", "-y",
-                    "-loop", "1", "-t", str(dur), "-i", img_path,
-                    "-vf", full_filter,
+                common_enc = [
                     "-c:v", "libx264",
                     "-preset", "ultrafast",
                     "-crf", "18",
                     "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt709",
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
+                    "-color_range", "tv",
                     "-r", str(fps),
                     str(seg_file)
                 ]
+                if asset_kind == "video":
+                    seg_cmd = ["ffmpeg", "-y", "-i", asset_path, "-an", "-vf", full_filter] + common_enc
+                else:
+                    seg_cmd = ["ffmpeg", "-y", "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", asset_path, "-vf", full_filter] + common_enc
                 proc = subprocess.run(seg_cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
                     raise RuntimeError(f"Failed encoding scene #{i+1} motion segment:\n{proc.stderr}")

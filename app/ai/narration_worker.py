@@ -76,6 +76,7 @@ class BatchPromptGenerationWorker(QThread):
         model: str = "qwen/qwen3.8-27b",
         batch_size: int = 10,
         force_regenerate: bool = False,
+        maps_dir: Optional[str] = None,
         parent=None
     ):
         super().__init__(parent)
@@ -89,6 +90,7 @@ class BatchPromptGenerationWorker(QThread):
         # Safe batch size clamp: 1 to 4 scenes per call prevents Groq token overflow and truncation
         self.batch_size = max(1, min(batch_size, 4))
         self.force_regenerate = force_regenerate
+        self.maps_dir = maps_dir
         self.engine = GroqEngine(default_model=model)
         self._is_cancelled = False
 
@@ -115,17 +117,55 @@ class BatchPromptGenerationWorker(QThread):
             self.generation_finished.emit(self.scenes)
             return
 
+        # Separate map-animation scenes from still-image scenes
+        map_scenes = [s for s in scenes_to_process if s.is_map_scene]
+        image_scenes = [s for s in scenes_to_process if not s.is_map_scene]
+
         completed_count = 0
         scene_map = {s.scene_id: s for s in self.scenes}
 
-        # Process in batches
-        for i in range(0, total_to_gen, self.batch_size):
+        # Render map animation MP4s for tactical_map scenes (excluded from still-image prompt expansion)
+        if map_scenes:
+            from pathlib import Path
+            from app.core.map_engine import MapEngine
+
+            target_maps_dir = Path(self.maps_dir) if self.maps_dir else Path("projects/maps_cache")
+            for m_sc in map_scenes:
+                if self._is_cancelled:
+                    break
+                self.progress_updated.emit(
+                    completed_count,
+                    total_to_gen,
+                    f"Rendering map animation for Scene #{m_sc.scene_id}..."
+                )
+                try:
+                    if MapEngine.is_available():
+                        mp4_path = MapEngine.render_scene_map(m_sc, target_maps_dir)
+                        eng = (m_sc.map_spec or {}).get("engine", "mapcast").upper()
+                        m_sc.prompt = f"[MAP ANIMATION - {eng}] {m_sc.visual_subject}"
+                        m_sc.is_validated = True
+                        m_sc.generation_status = "generated"
+                        if mp4_path:
+                            m_sc.map_video_path = mp4_path
+                    else:
+                        m_sc.generation_status = "error"
+                        self.scene_error.emit(m_sc.scene_id, "MapEngine unavailable (requires node + ffmpeg)")
+                except Exception as me:
+                    print(f"[BatchPromptWorker] Map render error for Scene {m_sc.scene_id}: {me}")
+                    m_sc.generation_status = "error"
+                    self.scene_error.emit(m_sc.scene_id, str(me))
+                completed_count += 1
+                self.batch_completed.emit([m_sc])
+
+        # Process still-image scenes in batches via Groq
+        total_img_to_gen = len(image_scenes)
+        for i in range(0, total_img_to_gen, self.batch_size):
             if self._is_cancelled:
                 break
 
-            batch = scenes_to_process[i:i + self.batch_size]
+            batch = image_scenes[i:i + self.batch_size]
             batch_num = (i // self.batch_size) + 1
-            total_batches = (total_to_gen + self.batch_size - 1) // self.batch_size
+            total_batches = (total_img_to_gen + self.batch_size - 1) // self.batch_size
 
             self.progress_updated.emit(
                 completed_count,

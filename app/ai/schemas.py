@@ -71,15 +71,18 @@ class SceneRegenerateRequest(BaseModel):
     custom_subject: Optional[str] = None
     visual_style_id: str = "zombie_survival"
     custom_style: Optional[str] = None
+    aspect_ratio: str = "16:9"
     continuity: Optional[StoryContinuity] = None
+    bibles: Optional[Dict[str, Any]] = None
     model_name: str = "qwen/qwen3.8-27b"
 
 
 class SceneRegenerateResponse(BaseModel):
     scene_id: str
-    visual_subject: str
+    visual_subject: str = ""
     prompt: str
     framing_suggestion: Optional[str] = None
+    scene: Optional[VisualScene] = None
     is_valid: bool = True
     validation_notes: Optional[str] = None
 

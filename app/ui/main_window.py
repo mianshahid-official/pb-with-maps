@@ -811,6 +811,7 @@ class MainWindow(QMainWindow):
         self.prompt_grid.scene_updated.connect(self._on_scene_edited)
         self.prompt_grid.delete_requested.connect(self._on_delete_scene)
         self.prompt_grid.add_scene_requested.connect(self._on_add_manual_scene)
+        self.prompt_grid.retry_failed_requested.connect(self._on_retry_failed_prompts)
         self.prompt_grid.export_requested.connect(self._on_export_dialog)
         self.prompt_grid.open_file_requested.connect(self._on_open_prompts_file)
         self.prompt_grid.approve_requested.connect(self._on_approve_plan)
@@ -3195,6 +3196,70 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Delete Failed", str(e))
 
+    def _on_retry_failed_prompts(self):
+        """Retries ONLY failed, rate-limited, or 1-line-fallback scenes without touching already-generated ones."""
+        if not self.project.state.scenes:
+            return
+        from app.ui.widgets.prompt_grid import PromptGridWidget
+        failed_scenes = [s for s in self.project.state.scenes if PromptGridWidget.is_failed_or_incomplete_scene(s)]
+        if not failed_scenes:
+            QMessageBox.information(self, "All Prompts Ready", "There are no failed or skipped prompts to retry.")
+            return
+
+        active_style = getattr(self.project.state, "style_preset_id", None) or self.project.config.visual_style_id or "zombie_survival"
+        story_text = self.story_text_edit.toPlainText().strip() or getattr(self.project.state, "story_raw_text", "")
+        target_model = getattr(self.settings, "default_model", None) or "qwen/qwen3.8-27b"
+        if "qwen3-30b" in target_model.lower():
+            target_model = "qwen/qwen3.8-27b"
+
+        req = JobCreateRequest(
+            project_name=self.project.name,
+            story_text=story_text,
+            narration=self.project.state.narration,
+            subject_id=self.project.config.subject_id,
+            custom_subject=self.project.config.custom_subject,
+            visual_style_id=active_style,
+            custom_style=self.project.config.custom_style,
+            image_count_mode=self.project.config.image_count_mode,
+            target_image_count=self.project.config.target_image_count,
+            timing_mode=TimingMode.AI_DECIDES,
+            min_duration=self.project.config.min_duration,
+            preferred_duration=self.project.config.preferred_duration,
+            max_duration=self.project.config.max_duration,
+            batch_size=self.settings.default_batch_size,
+            model_name=target_model,
+        )
+
+        self.start_gen_btn.setEnabled(False)
+        self.progress_panel.set_running_state(True)
+        self.prompt_grid.update_progress(f"Retrying {len(failed_scenes)} failed/skipped prompt(s)...", 10)
+
+        self.active_job_worker = CloudJobWorker(
+            base_url=self.settings.modal_api_url,
+            request=req,
+            api_key=self.settings.api_key,
+            auth_token=self.settings.auth_token,
+            plan_only=False,
+            scenes_to_generate=self.project.state.scenes,
+            analysis=self.project.state.analysis,
+            bibles=getattr(self.project.state, "extracted_bibles", None),
+            project_dir=self.project.project_dir,
+            retry_failed_only=True,
+        )
+        if not hasattr(self, "_active_workers"):
+            self._active_workers = []
+        self._active_workers.append(self.active_job_worker)
+        self.active_job_worker.finished.connect(
+            lambda w=self.active_job_worker: self._active_workers.remove(w) if w in self._active_workers else None
+        )
+        self.active_job_worker.progress_updated.connect(self._on_job_progress_updated)
+        self.active_job_worker.stage_changed.connect(self._on_job_stage_changed)
+        self.active_job_worker.scenes_streamed.connect(self._on_job_scenes_streamed)
+        self.active_job_worker.job_completed.connect(self._on_job_completed)
+        self.active_job_worker.job_failed.connect(self._on_job_failed)
+        self.active_job_worker.job_cancelled.connect(self._on_job_cancelled)
+        self.active_job_worker.start()
+
     def _on_retry_single_scene(self, scene: VisualScene):
         """Retries prompt generation for a single skipped or failed scene via Groq."""
         active_style = getattr(self.project.state, "style_preset_id", None) or self.project.config.visual_style_id or "zombie_survival"
@@ -3205,20 +3270,30 @@ class MainWindow(QMainWindow):
         if "qwen3-30b" in target_model.lower():
             target_model = "qwen/qwen3.8-27b"
 
+        ar_val = getattr(self.project.config.aspect_ratio, "value", str(self.project.config.aspect_ratio))
         req = SceneRegenerateRequest(
             scene=scene,
             story_summary=getattr(self.project.state, "story_raw_text", "")[:800],
             visual_style_id=active_style,
             custom_style=getattr(self.project.config, "custom_style", ""),
+            aspect_ratio=ar_val,
+            bibles=getattr(self.project.state, "extracted_bibles", None),
             model_name=target_model
         )
-        worker = SceneRegenerateWorker(request=req)
+        proj_dir = self.project.project_dir
+        maps_dir = str(Path(proj_dir) / "maps") if proj_dir else None
+        if scene.is_map_scene:
+            self.statusBar().showMessage(f"🗺️ Rendering map animation for Scene #{scene.scene_id}...", 6000)
+        worker = SceneRegenerateWorker(request=req, maps_dir=maps_dir)
         if not hasattr(self, "_single_retry_workers"):
             self._single_retry_workers = []
         self._single_retry_workers.append(worker)
 
         def _on_success(resp):
             scene.prompt = resp.prompt
+            if getattr(resp, "scene", None):
+                scene.map_video_path = getattr(resp.scene, "map_video_path", scene.map_video_path)
+                scene.map_spec = getattr(resp.scene, "map_spec", scene.map_spec)
             scene.generation_status = "generated"
             scene.is_validated = True
             if hasattr(self, "prompt_grid"):

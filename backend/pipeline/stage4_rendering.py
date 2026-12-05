@@ -109,7 +109,9 @@ class Stage4RenderingManager:
 
         missing_scenes = []
         for s in scenes:
-            if not s.image_path or not Path(s.image_path).exists():
+            has_map = bool(getattr(s, "map_video_path", None)) and Path(s.map_video_path).exists()
+            has_img = bool(s.image_path) and Path(s.image_path).exists()
+            if not has_map and not has_img:
                 missing_scenes.append(s.scene_id)
 
         if missing_scenes:
@@ -143,9 +145,12 @@ class Stage4RenderingManager:
         if not VideoRenderer.is_ffmpeg_available():
             raise RuntimeError("Local FFmpeg executable not found in system PATH. Please ensure FFmpeg is installed.")
 
-        # Ensure placeholders exist for any missing image
+        # Ensure placeholders exist for any missing image (skip scenes with rendered map MP4)
         temp_placeholder_dir = Path(output_video_path).parent / "temp_placeholders"
         for idx, s in enumerate(scenes):
+            has_map = bool(getattr(s, "map_video_path", None)) and Path(s.map_video_path).exists()
+            if has_map:
+                continue
             if not s.image_path or not Path(s.image_path).exists():
                 temp_placeholder_dir.mkdir(parents=True, exist_ok=True)
                 ph_path = temp_placeholder_dir / f"placeholder_{s.scene_id}.png"
