@@ -84,6 +84,8 @@ class VisualScene(BaseModel):
     image_path: Optional[str] = Field(default=None, description="Absolute path to generated image file on disk")
     map_spec: Optional[Dict[str, Any]] = Field(default=None, description="Structured map animation spec for tactical_map scenes")
     map_video_path: Optional[str] = Field(default=None, description="Absolute path to rendered map animation .mp4 on disk")
+    motion_spec: Optional[Dict[str, Any]] = Field(default=None, description="Structured motion graphic spec for document/counter/chart scenes")
+    motion_video_path: Optional[str] = Field(default=None, description="Absolute path to rendered motion graphic .mp4 on disk")
     continuity_tags: List[str] = Field(default_factory=list, description="Referenced recurring character/location/object tags")
     source_narrative_beat_ids: List[str] = Field(default_factory=list, description="IDs of source narrative beats")
     source_visual_beat_ids: List[str] = Field(default_factory=list, description="IDs of source visual beats")
@@ -107,6 +109,14 @@ class VisualScene(BaseModel):
     @property
     def is_map_scene(self) -> bool:
         return self.visual_modality == "tactical_map" or bool(self.map_spec) or bool(self.map_video_path)
+
+    @property
+    def is_motion_scene(self) -> bool:
+        return (
+            self.visual_modality in ("historical_document", "data_counter", "infographic_chart")
+            or bool(self.motion_spec)
+            or bool(self.motion_video_path)
+        )
 
     @model_validator(mode="after")
     def compute_and_verify_duration(self):

@@ -1164,10 +1164,18 @@ class MainWindow(QMainWindow):
                         for s in scenes
                     )
                     if has_prompts:
-                        self.plan_summary_lbl.setText(
-                            f"✓ <b>{num} Prompts Expanded & Ready!</b> &nbsp;|&nbsp; "
-                            f"<span style='color: #FF4B4B;'>All scene prompts generated via Groq</span>"
-                        )
+                        failed_cnt = sum(1 for s in scenes if PromptGridWidget.is_failed_or_incomplete_scene(s))
+                        if failed_cnt > 0:
+                            ok_cnt = num - failed_cnt
+                            self.plan_summary_lbl.setText(
+                                f"⚠️ <b>{ok_cnt}/{num} Prompts Ready</b> &nbsp;|&nbsp; "
+                                f"<span style='color: #FF5252;'>{failed_cnt} Rate-Limited / Failed — click 'Retry Failed ({failed_cnt})' after quota resets</span>"
+                            )
+                        else:
+                            self.plan_summary_lbl.setText(
+                                f"✓ <b>{num} Prompts Expanded & Ready!</b> &nbsp;|&nbsp; "
+                                f"<span style='color: #FF4B4B;'>All scene prompts generated via Groq</span>"
+                            )
                         self.approve_plan_btn.setText("➔ Next Step: Generate Images (Go to Images)")
                         self.approve_plan_btn.setEnabled(True)
                         self.approve_plan_btn.setStyleSheet("""

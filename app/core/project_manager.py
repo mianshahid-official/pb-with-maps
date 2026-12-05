@@ -236,6 +236,8 @@ class ProjectManager:
                                 image_path=item.get("image_path"),
                                 map_spec=item.get("map_spec"),
                                 map_video_path=item.get("map_video_path"),
+                                motion_spec=item.get("motion_spec"),
+                                motion_video_path=item.get("motion_video_path"),
                                 is_manually_edited=item.get("is_manually_edited", False),
                                 is_approved=item.get("is_approved", False),
                                 generation_status=item.get("generation_status", "pending"),

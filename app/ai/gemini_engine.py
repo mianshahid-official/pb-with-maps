@@ -12,6 +12,8 @@ from typing import List, Optional, Dict, Any
 
 import httpx
 
+from backend.inference.engine import BaseInferenceEngine
+
 
 class GeminiKeyPool:
     """Thread-safe multi-key pool with round-robin rotation and cooldown tracking."""
@@ -113,7 +115,7 @@ class GeminiKeyPool:
                     pass
 
 
-class GeminiEngine:
+class GeminiEngine(BaseInferenceEngine):
     """High-context Gemini REST client backed by GeminiKeyPool."""
 
     DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -138,6 +140,9 @@ class GeminiEngine:
 
     def has_keys(self) -> bool:
         return self.key_pool.get_key_count() > 0
+
+    def current_effective_max_tokens(self, baseline: int = 8192) -> int:
+        return 8192
 
     def generate_text(
         self,

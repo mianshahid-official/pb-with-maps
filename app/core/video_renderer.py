@@ -239,11 +239,13 @@ class VideoRenderer:
             if progress_callback:
                 progress_callback(5.0, "Preparing scene visual assets...")
 
-            # 1. Resolve visual assets (map video MP4 or image path) for all scenes
+            # 1. Resolve visual assets (map/motion video MP4 or image path) for all scenes
             prepared_assets: List[Tuple[str, str]] = []
             for i, sc in enumerate(scenes):
                 if getattr(sc, "map_video_path", None) and Path(sc.map_video_path).exists():
                     prepared_assets.append(("video", sc.map_video_path))
+                elif getattr(sc, "motion_video_path", None) and Path(sc.motion_video_path).exists():
+                    prepared_assets.append(("video", sc.motion_video_path))
                 elif sc.image_path and Path(sc.image_path).exists():
                     prepared_assets.append(("image", sc.image_path))
                 else:
@@ -259,19 +261,51 @@ class VideoRenderer:
 
             # 2. Memory-Safe Segmented Rendering (Immune to Out-Of-Memory and Windows CMD length limits)
             # Phase 1: Encode motion segments scene-by-scene (O(1) memory per scene)
+            from app.core.doc_effects import (
+                build_foley_wav,
+                build_photo_pile_image,
+                create_stamp_or_lower_third_png,
+                detect_stamp_cue,
+                is_slider_wipe_scene,
+            )
+
             seg_files: List[Path] = []
+            foley_events: List[Tuple[float, str]] = []
             total_scenes = len(scenes)
 
             import random
             rng = random.Random(1337)
             trans_mode = getattr(cfg, "transition_style", TransitionStyle.RANDOM)
             prev_end_frame = 0
+            recent_still_paths: List[str] = []
 
             for i, (sc, (asset_kind, asset_path)) in enumerate(zip(scenes, prepared_assets)):
+                start_sec = prev_end_frame / float(fps)
                 end_frame = max(prev_end_frame + 1, int(round(sc.end * fps))) if sc.end > 0 else (prev_end_frame + max(1, int(round(max(0.5, sc.duration) * fps))))
                 n_frames = max(1, end_frame - prev_end_frame)
                 exact_dur = n_frames / float(fps)
                 prev_end_frame = end_frame
+                prev_kind = prepared_assets[i - 1][0] if i > 0 else None
+                prev_path = prepared_assets[i - 1][1] if i > 0 else None
+
+                eff_asset_path = asset_path
+                if asset_kind == "image":
+                    recent_still_paths.append(asset_path)
+                    # #8 Photo Pile: 3+ consecutive short still images (<= 2.6s)
+                    if len(recent_still_paths) >= 3 and exact_dur <= 2.6 and sc.duration <= 2.6:
+                        pile_p = temp_dir / f"pile_{i:04d}.jpg"
+                        build_photo_pile_image(recent_still_paths, pile_p, target_w, target_h, seed=i + 10)
+                        eff_asset_path = str(pile_p)
+                        foley_events.append((start_sec, "shutter"))
+                else:
+                    recent_still_paths.clear()
+                    foley_events.append((start_sec, "parchment"))
+
+                use_slider = (
+                    asset_kind == "image"
+                    and prev_path is not None
+                    and is_slider_wipe_scene(sc, prev_kind, exact_dur)
+                )
 
                 if asset_kind == "video":
                     base_filter = (
@@ -293,9 +327,9 @@ class VideoRenderer:
                     )
                     base_filter = f"{zp},format=yuv420p,setsar=1"
 
-                # Dynamic Scene Transitions (Random, Dip to Black, Soft Fade, Flash)
+                # Dynamic Scene Transitions (#16 Magnesium Flashbulb + Dip/Fade)
                 trans_filter = ""
-                if trans_mode != TransitionStyle.CUT and exact_dur >= 1.0:
+                if trans_mode != TransitionStyle.CUT and exact_dur >= 1.0 and not use_slider:
                     chosen = trans_mode
                     if trans_mode == TransitionStyle.RANDOM:
                         chosen = rng.choice(["dip_black", "soft_fade", "soft_flash", "cut"])
@@ -312,8 +346,31 @@ class VideoRenderer:
                             trans_filter = f"fade=t=in:st=0:d={fade_dur:.3f}:color=black"
                     elif chosen == "soft_flash":
                         if i > 0:
-                            flash_d = min(0.18, exact_dur * 0.15)
-                            trans_filter = f"fade=t=in:st=0:d={flash_d:.3f}:color=white@0.6"
+                            if asset_kind == "image":
+                                # #16 Magnesium Flashbulb bloom decay
+                                trans_filter = "eq=brightness='if(lt(t,0.28),0.72*exp(-10*t),0)':eval=frame"
+                                foley_events.append((start_sec, "shutter"))
+                            else:
+                                flash_d = min(0.18, exact_dur * 0.15)
+                                trans_filter = f"fade=t=in:st=0:d={flash_d:.3f}:color=white@0.6"
+
+                # #6 Ink Rubber-Stamps & Typewriter Lower Thirds (on still-image scenes)
+                stamp_png: Optional[Path] = None
+                stamp_start = 0.45
+                if asset_kind == "image" and not use_slider:
+                    cue = detect_stamp_cue(sc, exact_dur)
+                    if cue:
+                        lbl, is_stamp = cue
+                        stamp_png = create_stamp_or_lower_third_png(
+                            lbl,
+                            temp_dir / f"stamp_{i:04d}.png",
+                            is_rubber_stamp=is_stamp,
+                            target_w=target_w,
+                            target_h=target_h,
+                        )
+                        stamp_start = 3.2 if exact_dur >= 5.5 else 0.45
+                        if is_stamp:
+                            foley_events.append((start_sec + stamp_start, "shutter"))
 
                 full_filter = f"{base_filter},{trans_filter}" if trans_filter else base_filter
 
@@ -331,9 +388,37 @@ class VideoRenderer:
                     str(seg_file)
                 ]
                 if asset_kind == "video":
-                    seg_cmd = ["ffmpeg", "-y", "-i", asset_path, "-an", "-vf", full_filter] + common_enc
+                    seg_cmd = ["ffmpeg", "-y", "-i", eff_asset_path, "-an", "-vf", full_filter] + common_enc
+                elif use_slider and prev_path is not None:
+                    # #12 Before vs. After Slider Wipe (prev_path -> eff_asset_path)
+                    wipe_dur = min(1.8, exact_dur * 0.65)
+                    fc = (
+                        f"[0:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p[va];"
+                        f"[1:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p[vb];"
+                        f"[va][vb]overlay=x='-main_w+trunc(main_w*min(1,t/{wipe_dur:.3f}))':y=0,trim=duration={exact_dur:.6f},setpts=PTS-STARTPTS[vout]"
+                    )
+                    seg_cmd = [
+                        "ffmpeg", "-y",
+                        "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", prev_path,
+                        "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", eff_asset_path,
+                        "-filter_complex", fc, "-map", "[vout]"
+                    ] + common_enc
+                elif stamp_png is not None:
+                    fc = (
+                        f"[0:v]{full_filter}[vbase];"
+                        f"[1:v]format=rgba[vst];"
+                        f"[vbase][vst]overlay=x=0:y=0:enable='between(t,{stamp_start:.2f},{exact_dur:.2f})'[vout]"
+                    )
+                    seg_cmd = [
+                        "ffmpeg", "-y",
+                        "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", eff_asset_path,
+                        "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", str(stamp_png),
+                        "-filter_complex", fc, "-map", "[vout]"
+                    ] + common_enc
                 else:
-                    seg_cmd = ["ffmpeg", "-y", "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", asset_path, "-vf", full_filter] + common_enc
+                    seg_cmd = ["ffmpeg", "-y", "-loop", "1", "-t", f"{exact_dur:.6f}", "-i", eff_asset_path, "-vf", full_filter] + common_enc
                 proc = subprocess.run(seg_cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
                     raise RuntimeError(f"Failed encoding scene #{i+1} motion segment:\n{proc.stderr}")
@@ -352,6 +437,10 @@ class VideoRenderer:
             # Phase 3: Final Composite Pass with audio, visual overlays, and karaoke subtitles
             current_v = "[0:v]"
             filter_chains = []
+
+            # #7 Global Cohesion Pass (subtle shared 16mm grain + vignette across all clips)
+            filter_chains.append(f"{current_v}noise=alls=4:allf=t+u[v_grain]")
+            current_v = "[v_grain]"
 
             # Overlays
             if cfg.video_overlay == VideoOverlay.SUBTLE_VIGNETTE:
@@ -382,24 +471,28 @@ class VideoRenderer:
                     filter_chains.append(f"{current_v}ass='{escaped_sub}'[vfinal]")
                     current_v = "[vfinal]"
 
-            final_cmd = [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(concat_txt.name),
-                "-i", str(audio_p.resolve())
-            ]
-
-            if filter_chains:
-                final_cmd.extend(["-filter_complex", ";\n".join(filter_chains), "-map", current_v])
-            else:
-                final_cmd.extend(["-map", "0:v"])
-
             # Calculate total expected duration
             total_duration = max(1.0, sum(sc.duration for sc in scenes))
             if narration and narration.duration_seconds > 0:
                 total_duration = min(total_duration, narration.duration_seconds)
 
+            # #7 Synthesized Micro-Foley SFX Track mixed quietly under voiceover
+            foley_wav = build_foley_wav(foley_events, total_duration + 1.0, temp_dir / "foley.wav")
+            filter_chains.append("[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=0:weights=1 0.15[afinal]")
+
+            final_cmd = [
+                "ffmpeg", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(concat_txt.name),
+                "-i", str(audio_p.resolve()),
+                "-i", str(foley_wav),
+            ]
+
+            if filter_chains:
+                final_cmd.extend(["-filter_complex", ";\n".join(filter_chains), "-map", current_v, "-map", "[afinal]"])
+            else:
+                final_cmd.extend(["-map", "0:v", "-map", "1:a"])
+
             final_cmd.extend([
-                "-map", "1:a",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
                 "-crf", "20",

@@ -176,15 +176,20 @@ class Stage3PromptGeneration:
 
         # Partition map scenes from still-image scenes
         map_scenes = [s for s in scenes_to_process if s.is_map_scene]
+        motion_scenes = [s for s in scenes_to_process if not s.is_map_scene and s.is_motion_scene]
         image_scenes = [s for s in scenes_to_process if not s.is_map_scene]
 
-        if map_scenes:
+        def _run_map_pipeline():
+            if not map_scenes and not motion_scenes:
+                return
             from pathlib import Path
             from app.core.map_engine import MapEngine
+            from app.core.motion_engine import MotionGraphicsEngine
 
             target_maps_dir = Path(maps_dir) if maps_dir else Path("projects/maps_cache")
+            target_motion_dir = target_maps_dir.parent / "motion"
             w, h = MapEngine.dimensions_for_aspect(aspect_ratio)
-            if engine is not None:
+            if map_scenes and engine is not None:
                 story_ctx = ""
                 if story_intelligence and getattr(story_intelligence, "story_bible", None):
                     story_ctx = str(story_intelligence.story_bible.get("logline", "") or "")
@@ -192,19 +197,19 @@ class Stage3PromptGeneration:
                 for idx, m_sc in enumerate(map_scenes, start=1):
                     if force_regenerate or not m_sc.map_spec or m_sc.generation_status != "generated":
                         if progress_callback:
-                            pct = round(2.0 + (idx / max(1, len(map_scenes))) * 5.0, 1)
-                            progress_callback(pct, f"Directing map animation {idx}/{len(map_scenes)} (Scene #{m_sc.scene_id}) via Groq...")
+                            pct = round((idx / max(1, len(map_scenes))) * 25.0, 1)
+                            progress_callback(pct, f"[MAP] Directing map {idx}/{len(map_scenes)} (Scene #{m_sc.scene_id}) via Groq...")
                         m_sc.map_spec = MapEngine.direct_map_spec_with_llm(
                             m_sc,
                             story_context=story_ctx,
                             style_name=style_label,
                             engine=engine,
                         )
-            if MapEngine.is_available():
+            if map_scenes and MapEngine.is_available():
                 def _on_map_prog(done_cnt, total_cnt, msg):
                     if progress_callback:
-                        pct = round(5.0 + (done_cnt / max(1, total_cnt)) * 15.0, 1)
-                        progress_callback(pct, msg)
+                        pct = round(25.0 + (done_cnt / max(1, total_cnt)) * 55.0, 1)
+                        progress_callback(pct, f"[MAP] {msg}")
 
                 MapEngine.render_all_map_scenes(
                     map_scenes,
@@ -222,57 +227,44 @@ class Stage3PromptGeneration:
                 if not m_sc.map_video_path:
                     m_sc.generation_status = "error" if not MapEngine.is_available() else m_sc.generation_status
 
-        total_to_process = len(image_scenes)
-        if total_to_process == 0:
-            if progress_callback:
-                progress_callback(100.0, "Map scenes rendered. No still-image prompts needed.")
-            return storyboard
+            if motion_scenes and MotionGraphicsEngine.is_available():
+                def _on_motion_prog(done_cnt, total_cnt, msg):
+                    if progress_callback:
+                        pct = round(80.0 + (done_cnt / max(1, total_cnt)) * 20.0, 1)
+                        progress_callback(pct, f"[MAP] {msg}")
 
-        # Process still-image scenes in batches. The batch size is derived from the engine's
-        # effective output cap and the measured per-prompt cost, so a batch
-        # always fits in the output budget (never truncate to fit).
-        batch_sz = derive_stage3_batch_size(engine, batch_size)
-        total_batches = (total_to_process + batch_sz - 1) // batch_sz
+                MotionGraphicsEngine.render_all_motion_scenes(
+                    motion_scenes,
+                    target_motion_dir,
+                    width=w,
+                    height=h,
+                    fps=int(kwargs.get("map_fps", 24)),
+                    force=force_regenerate,
+                    progress_callback=_on_motion_prog,
+                )
 
-        # Pass 1: Run through all batches. If a batch fails or is missing a scene,
-        # skip/postpone it and continue generating subsequent batches.
-        for b_idx in range(total_batches):
-            batch = image_scenes[b_idx * batch_sz : (b_idx + 1) * batch_sz]
-            batch_num = b_idx + 1
-            pct = round(10.0 + (b_idx / total_batches) * 75.0, 1)
+        def _run_image_pipeline():
+            total_to_process = len(image_scenes)
+            if total_to_process == 0:
+                return
+            active_engine = engine
+            batch_sz = derive_stage3_batch_size(engine, batch_size)
+            total_batches = (total_to_process + batch_sz - 1) // batch_sz
 
-            if progress_callback:
-                progress_callback(pct, f"Generating prompts: batch {batch_num}/{total_batches} ({len(batch)} scenes)...")
+            consecutive_empty_batches = 0
+            rate_limited_abort = False
+            for b_idx in range(total_batches):
+                batch = image_scenes[b_idx * batch_sz : (b_idx + 1) * batch_sz]
+                batch_num = b_idx + 1
+                pct = round(5.0 + (b_idx / total_batches) * 75.0, 1)
 
-            cls._generate_batch_with_retry(
-                engine=engine,
-                batch=batch,
-                system_prompt=system_prompt,
-                style_name=style_name,
-                style_id=target_style_id,
-                style_instructions=style_instructions,
-                aspect_ratio=aspect_ratio,
-                char_summary=char_summary,
-                env_summary=env_summary,
-                props_summary=props_summary,
-                style_summary=style_summary,
-                story_context=story_context,
-                max_retries=1,
-                raise_on_failure=False
-            )
-
-        # Pass 2: Retry pass for any skipped / missing scenes from Pass 1
-        missing_scenes = [s for s in scenes_to_process if not (s.prompt and s.prompt.strip())]
-        if missing_scenes:
-            total_missing = len(missing_scenes)
-            for m_idx, sc in enumerate(missing_scenes):
-                pct = round(80.0 + ((m_idx + 1) / total_missing) * 8.0, 1)
                 if progress_callback:
-                    progress_callback(pct, f"Retrying skipped scene {m_idx + 1}/{total_missing} (Scene #{sc.scene_id})...")
+                    progress_callback(pct, f"[PROMPTS] Generating prompts: batch {batch_num}/{total_batches} ({len(batch)} scenes)...")
 
+                before_ok = sum(1 for s in batch if s.prompt and s.prompt.strip() and not s.prompt.strip().startswith("[Prompt Generation Skipped"))
                 cls._generate_batch_with_retry(
                     engine=engine,
-                    batch=[sc],
+                    batch=batch,
                     system_prompt=system_prompt,
                     style_name=style_name,
                     style_id=target_style_id,
@@ -283,52 +275,140 @@ class Stage3PromptGeneration:
                     props_summary=props_summary,
                     style_summary=style_summary,
                     story_context=story_context,
-                    max_retries=2,
+                    max_retries=1,
                     raise_on_failure=False
                 )
+                after_ok = sum(1 for s in batch if s.prompt and s.prompt.strip() and not s.prompt.strip().startswith("[Prompt Generation Skipped"))
+                if after_ok <= before_ok:
+                    consecutive_empty_batches += 1
+                    if consecutive_empty_batches >= 2:
+                        rate_limited_abort = True
+                        if progress_callback:
+                            progress_callback(pct, "[PROMPTS] Groq rate limit exhausted across key pool — stopping cleanly so partial progress is saved.")
+                        break
+                else:
+                    consecutive_empty_batches = 0
 
-        # Second QC Pass: Detect duplicate/similar prompts, under-detailed prompts (<145w),
-        # or Bible mismatches, and rewrite them to be accurate to narration & Bibles.
-        from backend.inference.engine import MockInferenceEngine
-        is_mock_engine = isinstance(engine, MockInferenceEngine) or any(
-            isinstance(v, MockInferenceEngine) for v in vars(engine).values()
-        )
-        if len(scenes_to_process) > 1 and not kwargs.get("skip_qc") and not is_mock_engine:
-            cls._run_second_pass_qc(
-                engine=engine,
-                storyboard=storyboard,
-                scenes_to_check=scenes_to_process,
-                story_intelligence=story_intelligence,
-                system_prompt=system_prompt,
-                style_name=style_name,
-                style_id=target_style_id,
-                style_instructions=style_instructions,
-                aspect_ratio=aspect_ratio,
-                char_summary=char_summary,
-                env_summary=env_summary,
-                props_summary=props_summary,
-                style_summary=style_summary,
-                story_context=story_context,
-                progress_callback=progress_callback,
+            if rate_limited_abort:
+                # Automatic Groq -> Gemini failover with larger batch size (15 scenes/call)
+                fallback_engine = kwargs.get("fallback_engine")
+                if fallback_engine is None and type(engine).__name__ in ("GroqEngine", "GroqInferenceEngine"):
+                    try:
+                        from app.ai.gemini_engine import GeminiEngine
+                        gem = GeminiEngine()
+                        if gem.has_keys():
+                            fallback_engine = gem
+                    except Exception:
+                        fallback_engine = None
+
+                if fallback_engine is not None:
+                    active_engine = fallback_engine
+                    gem_pending = [
+                        s for s in image_scenes
+                        if not (s.prompt and s.prompt.strip() and not s.prompt.strip().startswith("[Prompt Generation Skipped"))
+                    ]
+                    gem_batch_sz = max(1, min(15, derive_stage3_batch_size(fallback_engine, 15)))
+                    gem_total_batches = (len(gem_pending) + gem_batch_sz - 1) // gem_batch_sz
+                    for gb_idx in range(gem_total_batches):
+                        g_batch = gem_pending[gb_idx * gem_batch_sz : (gb_idx + 1) * gem_batch_sz]
+                        g_pct = round(20.0 + ((gb_idx + 1) / max(1, gem_total_batches)) * 65.0, 1)
+                        if progress_callback:
+                            progress_callback(
+                                g_pct,
+                                f"[PROMPTS] Groq rate-limited — continuing via Gemini: batch {gb_idx + 1}/{gem_total_batches} ({len(g_batch)} scenes)...",
+                            )
+                        cls._generate_batch_with_retry(
+                            engine=fallback_engine,
+                            batch=g_batch,
+                            system_prompt=system_prompt,
+                            style_name=style_name,
+                            style_id=target_style_id,
+                            style_instructions=style_instructions,
+                            aspect_ratio=aspect_ratio,
+                            char_summary=char_summary,
+                            env_summary=env_summary,
+                            props_summary=props_summary,
+                            style_summary=style_summary,
+                            story_context=story_context,
+                            max_retries=1,
+                            raise_on_failure=False,
+                        )
+                    rate_limited_abort = False
+
+            missing_scenes = [] if rate_limited_abort else [s for s in image_scenes if not (s.prompt and s.prompt.strip())]
+            if missing_scenes:
+                total_missing = len(missing_scenes)
+                for m_idx, sc in enumerate(missing_scenes):
+                    pct = round(80.0 + ((m_idx + 1) / total_missing) * 8.0, 1)
+                    if progress_callback:
+                        progress_callback(pct, f"[PROMPTS] Retrying skipped scene {m_idx + 1}/{total_missing} (Scene #{sc.scene_id})...")
+
+                    cls._generate_batch_with_retry(
+                        engine=active_engine,
+                        batch=[sc],
+                        system_prompt=system_prompt,
+                        style_name=style_name,
+                        style_id=target_style_id,
+                        style_instructions=style_instructions,
+                        aspect_ratio=aspect_ratio,
+                        char_summary=char_summary,
+                        env_summary=env_summary,
+                        props_summary=props_summary,
+                        style_summary=style_summary,
+                        story_context=story_context,
+                        max_retries=2,
+                        raise_on_failure=False
+                    )
+
+            from backend.inference.engine import MockInferenceEngine
+            is_mock_engine = isinstance(engine, MockInferenceEngine) or any(
+                isinstance(v, MockInferenceEngine) for v in vars(engine).values()
             )
-
-        # Pass 3: Evaluate completeness
-        still_missing = [s for s in scenes_to_process if not (s.prompt and s.prompt.strip())]
-        if still_missing:
-            for sc in still_missing:
-                sc.generation_status = "error"
-                sc.is_validated = False
-
-            if allow_partial:
-                if progress_callback:
-                    progress_callback(100.0, f"Completed {total_to_process - len(still_missing)}/{total_to_process} prompts ({len(still_missing)} need retry).")
-                return storyboard
-            else:
-                missing_ids = [s.scene_id for s in still_missing]
-                raise RuntimeError(
-                    f"Stage 3 prompt generation failed: no prompt returned for scene(s) "
-                    f"{', '.join(missing_ids)} after retries. Failing loudly instead of filling a template prompt."
+            if len(image_scenes) > 1 and not kwargs.get("skip_qc") and not is_mock_engine:
+                cls._run_second_pass_qc(
+                    engine=active_engine,
+                    storyboard=storyboard,
+                    scenes_to_check=image_scenes,
+                    story_intelligence=story_intelligence,
+                    system_prompt=system_prompt,
+                    style_name=style_name,
+                    style_id=target_style_id,
+                    style_instructions=style_instructions,
+                    aspect_ratio=aspect_ratio,
+                    char_summary=char_summary,
+                    env_summary=env_summary,
+                    props_summary=props_summary,
+                    style_summary=style_summary,
+                    story_context=story_context,
+                    progress_callback=progress_callback,
                 )
+
+            still_missing = [s for s in image_scenes if not (s.prompt and s.prompt.strip())]
+            if still_missing:
+                for sc in still_missing:
+                    sc.generation_status = "error"
+                    sc.is_validated = False
+                if not allow_partial:
+                    missing_ids = [s.scene_id for s in still_missing]
+                    raise RuntimeError(
+                        f"Stage 3 prompt generation failed: no prompt returned for scene(s) "
+                        f"{', '.join(missing_ids)} after retries. Failing loudly instead of filling a template prompt."
+                    )
+
+        if (map_scenes or motion_scenes) and image_scenes:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_map = pool.submit(_run_map_pipeline)
+                f_img = pool.submit(_run_image_pipeline)
+                f_img.result()
+                f_map.result()
+        elif map_scenes or motion_scenes:
+            _run_map_pipeline()
+        elif image_scenes:
+            _run_image_pipeline()
+
+        if progress_callback:
+            progress_callback(100.0, "[PROMPTS] All prompts and map animations completed.")
 
         # Pre-heal natural narration pauses (gaps <= 2.0s) across the timeline
         cls._heal_storyboard_timeline_gaps(storyboard, max_gap=2.0)
@@ -343,7 +423,7 @@ class Stage3PromptGeneration:
                 raise
 
         if progress_callback:
-            progress_callback(100.0, f"Prompt generation complete for {total_to_process} scenes.")
+            progress_callback(100.0, f"[PROMPTS] Prompt generation complete for {len(scenes_to_process)} scenes.")
 
         return storyboard
 
@@ -545,19 +625,21 @@ INSTRUCTIONS:
         props = (getattr(story_intelligence, "objects_and_props", None) or []) if story_intelligence else []
 
         for sc in storyboard:
+            if getattr(sc, "is_map_scene", False):
+                continue
             prompt_txt = (sc.prompt or "").strip()
-            if not prompt_txt:
+            if not prompt_txt or prompt_txt.startswith(("[Prompt Generation Skipped", "[MAP ANIMATION", "[Planned Visual")):
                 continue
             toks = cls._content_tokens(prompt_txt)
             reasons: List[str] = []
 
-            # 1. Duplicate / similarity check against earlier scenes
+            # 1. Duplicate / similarity check against earlier scenes (strict >= 0.72 so shared topic/setting isn't flagged)
             dup_of = None
             for prev_id, prev_toks in seen_tokens:
                 if not toks or not prev_toks:
                     continue
                 union = len(toks | prev_toks)
-                if union > 0 and (len(toks & prev_toks) / union) >= 0.55:
+                if union > 0 and (len(toks & prev_toks) / union) >= 0.72:
                     dup_of = prev_id
                     break
             if dup_of and sc in scenes_to_check:
@@ -566,10 +648,10 @@ INSTRUCTIONS:
                     f"setting, and composition faithful to this scene's narration: '{sc.narration_excerpt[:140]}'."
                 )
 
-            # 2. Word-count detail check (target 180-220 words)
+            # 2. Word-count detail check (system prompt targets 2-4 concise sentences; only flag truly stubby <55w prompts)
             wc = len(prompt_txt.split())
-            if wc < 145 and sc in scenes_to_check:
-                reasons.append(f"Too short ({wc} words). Expand to 180-220 words with concrete visual details.")
+            if wc < 55 and sc in scenes_to_check:
+                reasons.append(f"Too short ({wc} words). Expand into 2-4 rich, concrete sentences (80-140 words) with clear subject, setting, and lighting.")
 
             # 3. Bible compliance check for characters & props
             if sc in scenes_to_check:
@@ -624,7 +706,7 @@ INSTRUCTIONS:
             return
 
         flagged_scenes = [s for s in scenes_to_check if s.scene_id in notes]
-        qc_batch_sz = min(2, derive_stage3_batch_size(engine, 2))
+        qc_batch_sz = derive_stage3_batch_size(engine, 10)
         total_batches = (len(flagged_scenes) + qc_batch_sz - 1) // qc_batch_sz
 
         for b_idx in range(total_batches):

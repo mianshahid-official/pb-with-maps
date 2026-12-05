@@ -372,3 +372,63 @@ def test_direct_map_spec_with_llm_builds_geomap_arrows():
     assert spec["engine"] == "geomap"
     assert spec["layers"][0]["anim"] == "draw"
     assert spec["banner"]["title"] == "MFECANE EXPANSION"
+
+
+def test_prompt_grid_dual_progress_bars_and_map_path_check(tmp_path):
+    from PySide6.QtWidgets import QApplication
+    from app.ui.widgets.prompt_grid import PromptGridWidget
+
+    app = QApplication.instance() or QApplication([])
+    grid = PromptGridWidget()
+    grid.show_progress("[PROMPTS] Starting...", 5.0)
+    grid.update_progress("[MAP] Rendering map 1/2...", 50.0)
+    grid.update_progress("[PROMPTS] Batch 2/10...", 20.0)
+
+    assert grid.live_progress_bar.value() == 20
+    assert grid.map_progress_bar.value() == 50
+    assert "Rendering map 1/2" in grid.map_progress_msg_lbl.text()
+
+    sc_map = _make_scene(1, 0.0, 4.0, subject="Map", modality="tactical_map")
+    assert PromptGridWidget.is_failed_or_incomplete_scene(sc_map)
+    mp4 = tmp_path / "scene_001.mp4"
+    mp4.write_bytes(b"mp4")
+    sc_map.map_video_path = str(mp4)
+    assert not PromptGridWidget.is_failed_or_incomplete_scene(sc_map)
+
+
+def test_gemini_engine_batch_size_and_stage3_failover():
+    import json
+    from app.ai.gemini_engine import GeminiEngine
+    from backend.pipeline.stage3_prompt_generation import Stage3PromptGeneration, derive_stage3_batch_size
+
+    gem = GeminiEngine(keys=["AIzaDummyKeyForUnitTest123"])
+    assert gem.current_effective_max_tokens(950) == 8192
+    assert derive_stage3_batch_size(gem, 15) == 15
+
+    class _RateLimitedGroq:
+        def current_effective_max_tokens(self, baseline=950):
+            return 800
+        def generate_text(self, *args, **kwargs):
+            raise RuntimeError("Rate limit wait budget exceeded")
+
+    class _MockGeminiFallback:
+        def current_effective_max_tokens(self, baseline=8192):
+            return 8192
+        def generate_text(self, prompt: str, **kwargs):
+            return json.dumps([
+                {"scene_id": "001", "prompt": "Wide archival photograph of desert landscape " + "word " * 160},
+                {"scene_id": "002", "prompt": "Medium archival photograph of mud-brick village " + "word " * 160},
+            ])
+
+    scenes = [_make_scene(1, 0.0, 4.0, subject="Desert"), _make_scene(2, 4.0, 8.0, subject="Village")]
+    for s in scenes:
+        s.prompt = ""
+    out = Stage3PromptGeneration.execute(
+        storyboard=scenes,
+        engine=_RateLimitedGroq(),
+        batch_size=1,
+        skip_qc=True,
+        allow_partial=True,
+        fallback_engine=_MockGeminiFallback(),
+    )
+    assert all(s.generation_status == "generated" and len(s.prompt.split()) >= 150 for s in out)

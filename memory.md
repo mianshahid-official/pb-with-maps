@@ -162,3 +162,26 @@
 - **Fixed Silent `json_mode=True` TypeError in Map Director (2026-12-05):**
   - Inspected `projects/In_1966_if_you_20261205_1646/maps/scene_011.mp4`, `019`, `034` — all showed Cyprus (Akrotiri/Dhekelia UK fallback) because `BaseInferenceEngine.generate_text()` does not accept `json_mode=True`, causing `direct_map_spec_with_llm()` to raise `TypeError` and fall back silently.
   - Removed `json_mode=True` from `MapEngine.direct_map_spec_with_llm()`, expanded `KNOWN_PLACES` with Botswana/Zimbabwe/South Africa/Taiwan/Philippines/etc., and updated the mock test signature to match `BaseInferenceEngine.generate_text`.
+- **Parallel Map + Prompt Execution & Dual Progress Bars (2026-12-05):**
+  - Fixed `NameError: name 'Path' is not defined` in `app/ui/widgets/prompt_grid.py` (`is_failed_or_incomplete_scene`).
+  - Updated `Stage3PromptGeneration.execute()` (`backend/pipeline/stage3_prompt_generation.py`) to run `_run_map_pipeline()` and `_run_image_pipeline()` concurrently via `ThreadPoolExecutor(max_workers=2)` when both exist, prefixing progress updates with `[MAP]` and `[PROMPTS]`.
+  - Added a second live progress bar (`map_progress_row` / `map_progress_bar`) inside `PromptGridWidget` (`app/ui/widgets/prompt_grid.py`) so map animations and prompt expansion display independent live progress bars simultaneously.
+- **All 8 Tier-1 Documentary Modules Implemented & E2E Verified (2026-12-05):**
+  - **Playwright + FFmpeg Motion Graphics (`app/core/motion_engine.py`, `app/engines/render_motion_scene.mjs`):**
+    - `#1 Document Highlighter` (`historical_document`) — aged parchment clipping with sweeping ink highlighter.
+    - `#9 Redacted / Declassified Reveal` (`historical_document` secret/martial-law cues) — peeling black redaction bar + `DECLASSIFIED` / `MARTIAL LAW` stamp slam.
+    - `#5 Stat Counters & Timelines` (`data_counter` / `infographic_chart`) — rolling counter + animated bars + year timeline scrubber.
+    - Wired into `Stage3PromptGeneration` (`_run_map_pipeline()`), `VisualScene` (`motion_spec`, `motion_video_path`), `StoryboardExporter`, and `ProjectManager`.
+  - **FFmpeg + Pillow Documentary Effects (`app/core/doc_effects.py`, `app/core/video_renderer.py`):**
+    - `#6 Ink Rubber-Stamps & Typewriter Lower Thirds`, `#8 Photo Pile` (3+ consecutive short still images), `#12 Before/After Slider Wipe` (per-frame `overlay=x`), `#16 Magnesium Flashbulb` (`eq=brightness` decay), and `#7 Global Cohesion` (`noise` grain + `build_foley_wav()` room tone, parchment unfolds, and shutter transients mixed via `amix`).
+  - **Tests:** `python -m pytest tests/test_tier1_effects.py tests/test_map_pipeline.py tests/test_4stage_pipeline.py -q` -> **27 passed in 24.70s** (including real Playwright + FFmpeg 9 E2E video render).
+- **Rate-Limit Early-Exit & Accurate Studio Banner (2026-12-05):**
+  - Updated `Stage3PromptGeneration.execute()` (`backend/pipeline/stage3_prompt_generation.py`) to stop Pass 1 & skip Pass 2 after 2 consecutive rate-limited empty batches instead of hammering Groq 390 times in 1s.
+  - Updated `MainWindow._on_sidebar_nav_changed("studio")` (`app/ui/main_window.py:1162`) to show accurate `{ok_cnt}/{num} Prompts Ready | {failed_cnt} Rate-Limited / Failed` instead of falsely claiming all prompts are ready.
+- **Automatic Groq -> Gemini Failover in Stage 3 (2026-12-05):**
+  - Updated `GeminiEngine` (`app/ai/gemini_engine.py`) to inherit `BaseInferenceEngine` and expose `current_effective_max_tokens(baseline=8192) -> 8192`, enabling `15` scenes per batch.
+  - Updated `Stage3PromptGeneration.execute()` (`backend/pipeline/stage3_prompt_generation.py`) to automatically fail over to `GeminiEngine` (`15` scenes/batch) when `GroqEngine` hits rate-limit exhaustion, and use `active_engine` for Pass 2 & Second-Pass QC.
+  - **Tests:** `python -m pytest tests/test_core_fixes.py tests/test_tier1_effects.py tests/test_map_pipeline.py tests/test_4stage_pipeline.py -q` -> **62 passed**.
+- **Second-Pass QC & System Prompt Fixes (2026-12-05):**
+  - Root cause of `"QC Pass: Rewriting 390 similar/Bible-flagged prompts (batch 111/195)"`: `image_prompt_generation.txt` instructed `2 to 4 concise descriptive sentences` (~80–120w), while `_find_qc_flagged_scenes()` (`backend/pipeline/stage3_prompt_generation.py:651`) flagged every prompt `< 145` words AND failed to skip `[Prompt Generation Skipped]` / map scenes, plus `_run_second_pass_qc()` hardcoded `min(2, ...)` batch size.
+  - Fixes: Skipped map/skipped/placeholder scenes in `_find_qc_flagged_scenes()`, lowered word floor from `145` to `55`, raised duplicate Jaccard threshold from `0.55` to `0.72`, scaled `_run_second_pass_qc()` batch size via `derive_stage3_batch_size(engine, 10)` (so Gemini uses `10` instead of `2`), and cleaned hardcoded zombie/hoodie boilerplate out of `config/system_prompts/image_prompt_generation.txt`.

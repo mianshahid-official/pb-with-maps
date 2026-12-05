@@ -168,6 +168,10 @@ class StoryboardExporter:
                 img_entry["map_video_path"] = sc.map_video_path
             if sc.map_spec:
                 img_entry["map_spec"] = sc.map_spec
+            if sc.motion_video_path:
+                img_entry["motion_video_path"] = sc.motion_video_path
+            if sc.motion_spec:
+                img_entry["motion_spec"] = sc.motion_spec
             images_list.append(img_entry)
 
         return {

@@ -4,6 +4,7 @@ Renders generated scenes as a responsive grid of visual prompt cards matching
 the modern production dashboard specification.
 """
 import re
+from pathlib import Path
 from typing import List, Optional
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QFont
@@ -818,6 +819,40 @@ class PromptGridWidget(QWidget):
         """)
         lp_layout.addWidget(self.live_progress_bar)
 
+        # Second live progress bar for Map Animations (shown when map scenes are rendering)
+        self.map_progress_row = QWidget()
+        mp_layout = QVBoxLayout(self.map_progress_row)
+        mp_layout.setContentsMargins(0, 4, 0, 0)
+        mp_layout.setSpacing(4)
+        mp_top = QHBoxLayout()
+        self.map_progress_msg_lbl = QLabel("🗺️ Maps: Preparing map animations...")
+        self.map_progress_msg_lbl.setStyleSheet(f"color: {COLOR_TEXT_PRIMARY}; font-size: 12px; font-weight: 700;")
+        mp_top.addWidget(self.map_progress_msg_lbl, 1)
+        self.map_progress_pct_lbl = QLabel("0%")
+        self.map_progress_pct_lbl.setStyleSheet("color: #FF8A65; font-size: 12px; font-weight: 800; font-family: monospace;")
+        mp_top.addWidget(self.map_progress_pct_lbl)
+        mp_layout.addLayout(mp_top)
+
+        self.map_progress_bar = QProgressBar()
+        self.map_progress_bar.setFixedHeight(8)
+        self.map_progress_bar.setRange(0, 100)
+        self.map_progress_bar.setValue(0)
+        self.map_progress_bar.setTextVisible(False)
+        self.map_progress_bar.setStyleSheet("""
+            QProgressBar {
+                background-color: #181818;
+                border: 1px solid #282828;
+                border-radius: 4px;
+            }
+            QProgressBar::chunk {
+                background: #FF7043;
+                border-radius: 3px;
+            }
+        """)
+        mp_layout.addWidget(self.map_progress_bar)
+        self.map_progress_row.setVisible(False)
+        lp_layout.addWidget(self.map_progress_row)
+
         self.live_progress_panel.setVisible(False)
         root.addWidget(self.live_progress_panel)
 
@@ -870,16 +905,29 @@ class PromptGridWidget(QWidget):
         pct = max(0, min(100, int(percentage)))
         self.progress_pct_lbl.setText(f"{pct}%")
         self.live_progress_bar.setValue(pct)
+        if hasattr(self, "map_progress_row"):
+            self.map_progress_bar.setValue(0)
+            self.map_progress_pct_lbl.setText("0%")
+            self.map_progress_row.setVisible(False)
         self.live_progress_panel.setVisible(True)
         if not self._spinner_timer.isActive():
             self._spinner_timer.start()
 
     def update_progress(self, message: str, percentage: float):
-        if message:
-            self.progress_msg_lbl.setText(message)
         pct = max(0, min(100, int(percentage)))
-        self.progress_pct_lbl.setText(f"{pct}%")
-        self.live_progress_bar.setValue(pct)
+        if message and message.startswith("[MAP]"):
+            clean_msg = message[5:].strip()
+            if hasattr(self, "map_progress_row"):
+                self.map_progress_row.setVisible(True)
+                self.map_progress_msg_lbl.setText(f"🗺️ {clean_msg}")
+                self.map_progress_pct_lbl.setText(f"{pct}%")
+                self.map_progress_bar.setValue(pct)
+        else:
+            if message:
+                clean_msg = message[9:].strip() if message.startswith("[PROMPTS]") else message
+                self.progress_msg_lbl.setText(clean_msg)
+            self.progress_pct_lbl.setText(f"{pct}%")
+            self.live_progress_bar.setValue(pct)
         if not self.live_progress_panel.isVisible():
             self.live_progress_panel.setVisible(True)
         if not self._spinner_timer.isActive():
@@ -887,6 +935,8 @@ class PromptGridWidget(QWidget):
 
     def hide_progress(self):
         self._spinner_timer.stop()
+        if hasattr(self, "map_progress_row"):
+            self.map_progress_row.setVisible(False)
         self.live_progress_panel.setVisible(False)
 
     @staticmethod
